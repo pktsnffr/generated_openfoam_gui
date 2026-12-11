@@ -14,6 +14,8 @@ from PySide6.QtCore import QThread, Signal
 
 from foamdesk.server.runtime import AUTH_PROMPT, PROTOCOL_VERSION
 
+PROFILE_FIELDS = ("host", "port", "user", "key")
+
 
 class Remote(QThread):
     connected = Signal(dict)
@@ -25,7 +27,7 @@ class Remote(QThread):
 
     def __init__(self, settings, local_state):
         super().__init__()
-        self.settings = settings
+        self.settings = settings.copy()
         self.local_state = Path(local_state)
         self.loop = None
         self.connection = None
@@ -57,7 +59,7 @@ class Remote(QThread):
             self.loop.call_soon_threadsafe(finish)
 
     async def verify_host(self, host, port):
-        key = await asyncssh.get_server_host_key(host, port=port)
+        key = await asyncio.wait_for(asyncssh.get_server_host_key(host, port=port), 30)
         if key is None:
             raise ValueError("SSH server did not provide a host key")
         public = key.export_public_key().decode().strip()
@@ -93,37 +95,45 @@ class Remote(QThread):
         self.loop = asyncio.get_running_loop()
         self.session_task = asyncio.current_task()
         self.lock = asyncio.Lock()
+        password = self.settings.pop("password", None)
+        passphrase = self.settings.pop("passphrase", None)
+        stage = "SSH connection"
         try:
-            host, port = self.settings["host"], self.settings["port"]
+            host, port = self.settings["host"], self.settings["port"] or ()
             key = await self.verify_host(host, port)
-            options = {"port": port, "known_hosts": ([key], [], []), "keepalive_interval": 15}
-            for setting, option in [
-                ("user", "username"),
-                ("password", "password"),
-                ("passphrase", "passphrase"),
-            ]:
-                if self.settings.get(setting):
-                    options[option] = self.settings[setting]
+            options = {
+                "port": port,
+                "known_hosts": ([key], [], []),
+                "keepalive_interval": 15,
+                "connect_timeout": 30,
+            }
+            options.update(
+                {
+                    key: value
+                    for key, value in (
+                        ("username", self.settings.get("user")),
+                        ("password", password),
+                        ("passphrase", passphrase),
+                    )
+                    if value
+                }
+            )
             if self.settings.get("key"):
-                options["client_keys"] = [self.settings["key"]]
+                options["client_keys"] = [str(Path(self.settings["key"]).expanduser())]
             self.connection = await asyncssh.connect(host, **options)
-            self.settings.pop("password", None)
-            self.settings.pop("passphrase", None)
+            del password, passphrase, options
+            stage = "Opening SSH file transfer"
             self.sftp = await self.connection.start_sftp_client()
-            self.home = await self.sftp.realpath(".")
-            self.state = self.home + "/.local/share/foamdesk"
-            await self.deploy()
-            self.connected.emit(await self.rpc("hello"))
+            self.state = await self.sftp.realpath(".") + "/.local/share/foamdesk"
+            stage = "Deploying remote agent"
+            self.connected.emit(await self.deploy())
             await self.connection.wait_closed()
         except Exception as error:
-            self.error.emit(str(error))
+            self.error.emit(f"{stage}: {str(error) or type(error).__name__}")
         finally:
-            if self.socket:
-                self.socket.close(0)
+            self.detach()
             if self.context:
                 self.context.term()
-            if self.forward:
-                self.forward.close()
             if self.connection:
                 self.connection.close()
                 await self.connection.wait_closed()
@@ -152,23 +162,35 @@ class Remote(QThread):
             raise ValueError(f"Remote command failed ({result.exit_status}). See the log output.")
 
     async def deploy(self):
-        server = Path(__file__).resolve().parents[1] / "server"
-        files = sorted(server.glob("*.py"))
+        package = Path(__file__).resolve().parents[1]
+        files = [package / "__init__.py", *sorted((package / "server").glob("*.py"))]
         digest = hashlib.sha256(
             b"".join(p.name.encode() + p.read_bytes() for p in files)
         ).hexdigest()[:16]
         self.release = self.state + "/releases/" + digest
-        remote_package = self.release + "/foamdesk"
-        await self.sftp.makedirs(remote_package + "/server", exist_ok=True)
-        async with self.sftp.open(remote_package + "/__init__.py", "w") as stream:
-            await stream.write("")
-        for file in files:
-            destination = remote_package + "/server/" + file.name
-            if not await self.sftp.exists(destination):
-                temporary = destination + ".upload-" + uuid.uuid4().hex
-                await self.sftp.put(str(file), temporary)
-                await self.sftp.posix_rename(temporary, destination)
         self.python = self.release + "/.venv/bin/python"
+        endpoint_path = self.state + "/endpoint.json"
+        self.context = zmq.asyncio.Context()
+        previous = await self.probe(endpoint_path)
+        if previous and previous["build"] == digest:
+            return previous
+
+        preflight = await self.connection.run(
+            "python3 -c "
+            + shlex.quote(
+                "import sys; sys.exit(not (sys.platform == 'linux' and sys.version_info >= (3,10)))"
+            ),
+            check=False,
+        )
+        if preflight.exit_status:
+            raise ValueError("The remote agent requires Linux with Python 3.10 or newer.")
+        remote_package = self.release + "/foamdesk"
+        self.output.emit("Checking remote agent files…\n")
+        await self.sftp.makedirs(remote_package + "/server", exist_ok=True)
+        for file in files:
+            await self.upload(
+                file, f"{remote_package}/{file.relative_to(package).as_posix()}", replace=False
+            )
         ready = await self.connection.run(
             shlex.join([self.python, "-c", "import zmq"]), check=False
         )
@@ -176,60 +198,62 @@ class Remote(QThread):
             self.output.emit("Preparing the remote Python agent…\n")
             venv = shlex.quote(self.release + "/.venv")
             bootstrap = (
-                "set -e\npython3 -c 'import sys; assert sys.version_info >= (3,10)'\n"
+                "set -e\n"
                 f"if {shlex.quote(self.python)} -c 'import zmq' 2>/dev/null; then exit 0; fi\n"
                 f"if ! python3 -m venv {venv}; then\n"
-                f"sudo -S -p {shlex.quote(AUTH_PROMPT + chr(10))} "
-                "apt-get install -y python3-venv\n"
+                "if ! command -v apt-get >/dev/null; then\n"
+                "  echo 'Install venv support for the remote python3 interpreter.' >&2\n"
+                "  exit 1\nfi\n"
+                f'if [ "$(id -u)" -ne 0 ]; then set -- sudo -S -p {shlex.quote(AUTH_PROMPT + chr(10))}; fi\n'
+                '"$@" apt-get update\n'
+                '"$@" apt-get install -y python3-venv\n'
                 f"python3 -m venv {venv}\nfi\n"
                 f"{shlex.quote(self.python)} -m pip install --disable-pip-version-check pyzmq==27.3.0\n"
             )
-            script = self.release + "/bootstrap.sh"
-            async with self.sftp.open(script, "w") as stream:
-                await stream.write(bootstrap)
             lock_script = (
                 "import fcntl,subprocess,sys; "
                 "lock=open(sys.argv[1],'w'); fcntl.flock(lock,fcntl.LOCK_EX); "
-                "sys.exit(subprocess.call(['bash',sys.argv[2]]))"
+                "sys.exit(subprocess.call(['bash','-c',sys.argv[2]]))"
             )
             await self.stream(
-                shlex.join(["python3", "-c", lock_script, self.release + "/bootstrap.lock", script])
+                shlex.join(
+                    ["python3", "-c", lock_script, self.release + "/bootstrap.lock", bootstrap]
+                )
             )
-        self.context = zmq.asyncio.Context()
-        endpoint_path = self.state + "/endpoint.json"
-        # Probe an existing agent through its authenticated endpoint, regardless of payload version.
-        if await self.sftp.exists(endpoint_path):
-            try:
-                await self.attach(endpoint_path)
-                info = await self.rpc("hello", timeout=4)
-                if info.get("build") == digest:
-                    return
-                await self.rpc("shutdown")
-                await asyncio.sleep(0.4)
-                self.socket.close(0)
-                self.forward.close()
-            except (ValueError, asyncio.TimeoutError):
-                if self.forward:
-                    self.forward.close()
-                if self.socket:
-                    self.socket.close(0)
+        if previous:
+            await self.rpc("shutdown")
+            self.detach()
         command = (
-            f"cd {shlex.quote(self.release)} && nohup {shlex.quote(self.python)} "
+            f"cd {shlex.quote(self.release)} && {{ nohup {shlex.quote(self.python)} "
             f"-m foamdesk.server.agent --state {shlex.quote(self.state)} "
-            f">{shlex.quote(self.state + '/agent.log')} 2>&1 < /dev/null &"
+            f">>{shlex.quote(self.state + '/agent.log')} 2>&1 < /dev/null & }}"
         )
+        self.output.emit("Starting and checking remote agent…\n")
+        # Wait until the old process removes its endpoint before starting the new one.
+        if previous:
+            for _ in range(40):
+                if not await self.sftp.exists(endpoint_path):
+                    break
+                await asyncio.sleep(0.25)
         await self.connection.run(command, check=True)
-        for attempt in range(40):
-            if await self.sftp.exists(endpoint_path):
-                await self.attach(endpoint_path)
-                try:
-                    await self.rpc("hello", timeout=4)
-                    return
-                except (ValueError, asyncio.TimeoutError):
-                    self.socket.close(0)
-                    self.forward.close()
+        for _ in range(40):
+            info = await self.probe(endpoint_path)
+            if info and info["build"] == digest:
+                return info
             await asyncio.sleep(0.25)
         raise ValueError(f"Agent did not start. Inspect {self.state}/agent.log")
+
+    async def probe(self, endpoint_path):
+        self.detach()
+        try:
+            await self.attach(endpoint_path)
+        except asyncssh.SFTPNoSuchFile:
+            return None
+        except asyncssh.ChannelOpenError as error:
+            if error.code == asyncssh.OPEN_CONNECT_FAILED:
+                return None
+            raise ValueError(f"SSH could not forward to the agent: {error}") from error
+        return await self.rpc("hello")
 
     async def attach(self, endpoint_path):
         async with self.sftp.open(endpoint_path) as stream:
@@ -238,10 +262,48 @@ class Remote(QThread):
             raise ValueError(
                 "Remote agent protocol differs. Stop the old agent before reconnecting."
             )
-        self.forward = await self.connection.forward_local_port(
-            "127.0.0.1", 0, "127.0.0.1", self.endpoint["port"]
-        )
+        port = self.endpoint["port"]
+        # Opening a channel reports SSH forwarding policy and stale endpoints directly.
+        _, writer = await self.connection.open_connection("127.0.0.1", port)
+        writer.close()
+        await writer.wait_closed()
+        self.forward = await self.connection.forward_local_port("127.0.0.1", 0, "127.0.0.1", port)
         self.new_socket()
+
+    def detach(self):
+        if self.socket:
+            self.socket.close(0)
+            self.socket = None
+        if self.forward:
+            self.forward.close()
+            self.forward = None
+
+    async def upload(self, local, destination, *, replace):
+        exists = await self.sftp.exists(destination)
+        if exists and not replace:
+            return
+        temporary = destination + ".upload-" + uuid.uuid4().hex
+        try:
+            await self.sftp.put(local, temporary)
+            if replace and exists:
+                await self.sftp.posix_rename(temporary, destination)
+            else:
+                try:
+                    await self.sftp.rename(temporary, destination)
+                except asyncssh.SFTPError:
+                    if replace or not await self.sftp.exists(destination):
+                        raise
+        finally:
+            if await self.sftp.exists(temporary):
+                await self.sftp.remove(temporary)
+
+    async def download(self, remote, local):
+        temporary = Path(f"{local}.{uuid.uuid4().hex}.partial")
+        try:
+            await self.sftp.get(remote, temporary)
+            temporary.replace(local)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def new_socket(self):
         if self.socket:
@@ -286,22 +348,12 @@ class Remote(QThread):
                 local = params.pop("local")
                 info = await self.rpc("transfer_path", upload=action == "upload", **params)
                 if action == "download":
-                    temporary = str(local) + ".partial"
-                    await self.sftp.get(info["path"], temporary)
-                    Path(temporary).replace(local)
+                    await self.download(info["path"], local)
                 else:
-                    temporary = info["path"] + ".upload-" + uuid.uuid4().hex
-                    try:
-                        await self.sftp.put(local, temporary)
-                        await self.sftp.posix_rename(temporary, info["path"])
-                    finally:
-                        if await self.sftp.exists(temporary):
-                            await self.sftp.remove(temporary)
+                    await self.upload(local, info["path"], replace=True)
                 result = local
             elif action == "install_log":
-                temporary = params["local"] + ".partial"
-                await self.sftp.get(self.state + "/OpenFoamInstallLog.txt", temporary)
-                Path(temporary).replace(params["local"])
+                await self.download(self.state + "/OpenFoamInstallLog.txt", params["local"])
                 result = params["local"]
             else:
                 result = await self.rpc(action, **params)

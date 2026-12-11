@@ -3,11 +3,12 @@
 import asyncio
 import os
 import shlex
+import socket
 
 import asyncssh
 
 from foamdesk.client.transport import Remote
-from foamdesk.server.runtime import AUTH_PROMPT
+from foamdesk.server.runtime import AUTH_PROMPT, atomic_json
 
 
 def test_deploy_and_reconnect_over_key_authenticated_ssh(tmp_path):
@@ -38,6 +39,9 @@ async def ssh_scenario(tmp_path):
             if path in {b".", b""}:
                 return os.fsencode(home)
             return super().realpath(path)
+
+        def posix_rename(self, oldpath, newpath):
+            raise asyncssh.SFTPOpUnsupported("Test server only supports standard SFTP rename")
 
     async def execute(channel):
         environment = dict(os.environ)
@@ -96,15 +100,20 @@ async def ssh_scenario(tmp_path):
         )
         remote.sftp = await remote.connection.start_sftp_client()
         remote.state = str(home / ".local/share/foamdesk")
+        state = home / ".local/share/foamdesk"
+        state.mkdir(parents=True)
         if os.environ.get("FOAMDESK_TEST_BASHRC"):
-            from foamdesk.server.runtime import atomic_json
-
-            state = home / ".local/share/foamdesk"
-            state.mkdir(parents=True)
             atomic_json(state / "config.json", {"bashrc": os.environ["FOAMDESK_TEST_BASHRC"]})
-        await remote.deploy()
-        hello = await remote.rpc("hello")
+        # A previous process can leave an endpoint pointing at a closed port.
+        with socket.socket() as stale:
+            stale.bind(("127.0.0.1", 0))
+            atomic_json(
+                state / "endpoint.json",
+                {"port": stale.getsockname()[1], "token": "stale", "pid": 0, "protocol": 1},
+            )
+            hello = await remote.deploy()
         assert hello["protocol"] == 1
+        assert (await remote.sftp.stat(remote.release + "/foamdesk/server/agent.py")).size > 0
         first_pid = remote.endpoint["pid"]
 
         command = "printf '%s\\n' " + shlex.quote(AUTH_PROMPT)
@@ -115,10 +124,9 @@ async def ssh_scenario(tmp_path):
         assert "authenticated" in "".join(output)
         assert "test-auth-response" not in "".join(output)
 
-        remote.socket.close(0)
-        remote.forward.close()
-        await remote.attach(remote.state + "/endpoint.json")
-        assert (await remote.rpc("hello"))["workspace"] == hello["workspace"]
+        remote.detach()
+        remote.context.term()
+        assert (await remote.deploy())["workspace"] == hello["workspace"]
         assert remote.endpoint["pid"] == first_pid
 
         await remote.socket.send_json({"token": "wrong", "method": "hello"})
