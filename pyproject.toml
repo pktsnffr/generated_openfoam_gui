@@ -1,0 +1,35 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "foamdesk"
+version = "0.1.0"
+description = "Desktop workbench and SSH-deployed agent for OpenFOAM"
+requires-python = ">=3.10"
+dependencies = [
+  "PySide6-Essentials>=6.8,<7",
+  "asyncssh>=2.21,<3",
+  "pyzmq>=27,<28",
+  "pyqtgraph>=0.13,<0.15",
+  "pyvista>=0.46,<0.50",
+  "pyvistaqt>=0.11,<0.15",
+]
+
+[project.scripts]
+foamdesk = "foamdesk.client.app:main"
+
+[dependency-groups]
+dev = ["pytest>=8,<10", "ruff>=0.11"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["foamdesk"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "PLW1510"]

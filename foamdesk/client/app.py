@@ -1,0 +1,858 @@
+"""FoamDesk desktop entry point."""
+
+import os
+import shlex
+import sys
+import uuid
+import zipfile
+from pathlib import Path
+
+os.environ.setdefault("QT_API", "pyside6")
+
+from PySide6.QtCore import QStandardPaths, Qt, QTimer
+from PySide6.QtGui import QAction, QColor, QFont
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QDockWidget,
+    QFileDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QSpinBox,
+    QTabWidget,
+    QToolBar,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .monitor import Monitor, TableMonitor
+from .transport import Remote
+
+
+class ConnectionDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Connect to OpenFOAM server")
+        self.setMinimumWidth(460)
+        form = QFormLayout(self)
+        self.fields = {}
+        for key, label, placeholder in [
+            ("host", "Server / SSH alias", "simulation.example.com"),
+            ("user", "SSH user", "Use SSH configuration"),
+            ("key", "Private key path", "Use local SSH agent and default keys"),
+            ("passphrase", "Key passphrase", "If your key requires a passphrase"),
+            ("password", "SSH password", "Optional password authentication"),
+        ]:
+            field = QLineEdit()
+            field.setPlaceholderText(placeholder)
+            if key in {"password", "passphrase"}:
+                field.setEchoMode(QLineEdit.EchoMode.Password)
+            self.fields[key] = field
+            form.addRow(label, field)
+        self.port = QSpinBox()
+        self.port.setRange(1, 65535)
+        self.port.setValue(22)
+        form.addRow("SSH port", self.port)
+        self.fields["host"].setText(os.environ.get("FOAMDESK_HOST", ""))
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+
+    def settings(self):
+        values = {key: field.text().strip() for key, field in self.fields.items()}
+        # Passwords may contain leading or trailing whitespace.
+        for key in ("password", "passphrase"):
+            values[key] = self.fields[key].text()
+            self.fields[key].clear()
+        values["port"] = self.port.value()
+        return values
+
+
+class Window(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("FoamDesk — OpenFOAM workbench")
+        self.resize(1440, 900)
+        self.remote = None
+        self.case = None
+        self.current_file = None
+        self.file_revision = None
+        self.current_job = None
+        self.job_offsets = {}
+        self.monitor = Monitor()
+        self.polling = False
+        self.plotter = None
+        self.curves = {}
+        self.data_file = None
+        self.data_offset = 0
+        self.data_monitor = TableMonitor()
+        self.data_curves = {}
+        self.data_polling = False
+        self.info = None
+        self.local_state = Path(
+            QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
+        )
+        self.local_state.mkdir(parents=True, exist_ok=True)
+        self.build_interface()
+        self.timer = QTimer(self)
+        self.timer.setInterval(1500)
+        self.timer.timeout.connect(self.poll)
+        self.timer.start()
+
+    def action(self, toolbar, title, callback):
+        action = QAction(title, self)
+        action.triggered.connect(callback)
+        toolbar.addAction(action)
+        return action
+
+    def build_interface(self):
+        toolbar = QToolBar("Connection and cases")
+        toolbar.setMovable(False)
+        self.addToolBar(toolbar)
+        self.action(toolbar, "Connect", self.connect_server)
+        self.action(toolbar, "Disconnect", self.disconnect_server)
+        toolbar.addSeparator()
+        self.action(toolbar, "Install OpenFOAM 14", self.install_openfoam)
+        self.action(toolbar, "OpenFOAM path", self.configure_openfoam)
+        self.action(toolbar, "Save install log", self.save_install_log)
+        toolbar.addSeparator()
+        self.action(toolbar, "New tutorial case", self.new_case)
+        self.action(toolbar, "Import remote case", self.import_case)
+        self.action(toolbar, "New case file", self.new_file)
+        self.action(toolbar, "Refresh", self.refresh)
+
+        self.tabs = QTabWidget()
+        self.setCentralWidget(self.tabs)
+        self.viewer = QWidget()
+        self.viewer_layout = QVBoxLayout(self.viewer)
+        viewer_tools = QHBoxLayout()
+        for title, callback in [
+            ("Open local VTK / geometry", self.open_local),
+            ("View selected remote file", self.view_remote),
+            ("Upload geometry", self.upload_geometry),
+        ]:
+            button = QPushButton(title)
+            button.clicked.connect(callback)
+            viewer_tools.addWidget(button)
+        self.viewer_layout.addLayout(viewer_tools)
+        color_row = QHBoxLayout()
+        color_row.addWidget(QLabel("Color field"))
+        self.color_field = QComboBox()
+        self.color_field.addItem("Solid color")
+        self.color_field.currentTextChanged.connect(self.color_changed)
+        color_row.addWidget(self.color_field, 1)
+        self.viewer_layout.addLayout(color_row)
+        self.viewer_hint = QLabel("Open geometry or a VTK result to start the 3D viewport.")
+        self.viewer_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.viewer_layout.addWidget(self.viewer_hint, 1)
+        self.tabs.addTab(self.viewer, "3D view")
+
+        parameter_page = QWidget()
+        parameters = QVBoxLayout(parameter_page)
+        entry_row = QHBoxLayout()
+        self.entry_key = QComboBox()
+        self.entry_key.setEditable(True)
+        self.entry_key.addItems(
+            [
+                "endTime",
+                "deltaT",
+                "writeInterval",
+                "startFrom",
+                "stopAt",
+                "solver",
+                "runTimeModifiable",
+                "SIMPLE/nNonOrthogonalCorrectors",
+            ]
+        )
+        self.entry_key.setToolTip("Any dictionary entry or slash-separated nested path")
+        self.entry_value = QLineEdit()
+        self.entry_value.setPlaceholderText("Scalar, word, vector, list or dictionary value")
+        entry_row.addWidget(self.entry_key)
+        entry_row.addWidget(self.entry_value, 1)
+        for title, callback in [("Read entry", self.read_entry), ("Set entry", self.set_entry)]:
+            button = QPushButton(title)
+            button.clicked.connect(callback)
+            entry_row.addWidget(button)
+        parameters.addLayout(entry_row)
+        self.file_label = QLabel("Select a case file from the tree")
+        parameters.addWidget(self.file_label)
+        self.editor = QPlainTextEdit()
+        self.editor.setFont(QFont("monospace", 11))
+        self.editor.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.editor.setReadOnly(True)
+        parameters.addWidget(self.editor, 1)
+        save_row = QHBoxLayout()
+        self.validate = QCheckBox("Validate with foamDictionary before saving")
+        self.validate.setChecked(True)
+        save_row.addWidget(self.validate)
+        save_row.addStretch()
+        save = QPushButton("Save to server")
+        save.clicked.connect(self.save_file)
+        save_row.addWidget(save)
+        parameters.addLayout(save_row)
+        self.tabs.addTab(parameter_page, "Case parameters")
+
+        import pyqtgraph as pg
+
+        self.plot = pg.PlotWidget(background="w")
+        self.plot.addLegend()
+        self.plot.setLabel("bottom", "Simulation time")
+        self.plot.setLabel("left", "Initial residual")
+        self.plot.setLogMode(y=True)
+        self.plot.showGrid(x=True, y=True, alpha=0.2)
+        self.tabs.addTab(self.plot, "Live residuals")
+        self.data_plot = pg.PlotWidget(background="w")
+        self.data_plot.addLegend()
+        self.data_plot.setLabel("bottom", "Simulation time")
+        self.data_plot.showGrid(x=True, y=True, alpha=0.2)
+        self.tabs.addTab(self.data_plot, "Sampled data")
+
+        self.files = QTreeWidget()
+        self.files.setHeaderLabel("Cases and files")
+        self.files.itemClicked.connect(self.choose_item)
+        self.dock("Case browser", self.files, Qt.DockWidgetArea.LeftDockWidgetArea)
+        workspaces = QListWidget()
+        workspaces.addItems(["Setup", "Mesh", "Run", "Monitor", "Results", "Export"])
+        workspaces.setMaximumHeight(180)
+        workspaces.currentTextChanged.connect(self.workspace_changed)
+        self.dock("Workspaces", workspaces, Qt.DockWidgetArea.LeftDockWidgetArea)
+
+        job_panel = QWidget()
+        jobs_layout = QVBoxLayout(job_panel)
+        self.operation = QComboBox()
+        self.operation.setEditable(True)
+        self.operation.addItems(
+            [
+                "blockMesh",
+                "snappyHexMesh",
+                "checkMesh",
+                "solve",
+                "restart",
+                "decompose",
+                "reconstruct",
+                "postprocess",
+                "export",
+            ]
+        )
+        self.operation.setToolTip(
+            "Choose an operation or enter an OpenFOAM executable and arguments"
+        )
+        jobs_layout.addWidget(self.operation)
+        self.processes = QSpinBox()
+        self.processes.setRange(1, 256)
+        self.processes.setPrefix("MPI ranks  ")
+        self.processes.setToolTip(
+            "Set numberOfSubdomains in decomposeParDict and decompose before parallel runs"
+        )
+        jobs_layout.addWidget(self.processes)
+        self.export_fields = QLineEdit()
+        self.export_fields.setPlaceholderText("Export fields, e.g. p U · blank includes all")
+        jobs_layout.addWidget(self.export_fields)
+        self.surface_only = QCheckBox("Export boundary surfaces only")
+        self.surface_only.setChecked(True)
+        jobs_layout.addWidget(self.surface_only)
+        for title, callback in [
+            ("Start operation", self.start_job),
+            ("Write and stop solver", self.graceful_stop),
+            ("Cancel selected job", self.cancel_job),
+            ("Download selected file", self.download_file),
+            ("Download and view VTK export", self.download_export),
+            ("Monitor selected data file", self.monitor_data_file),
+        ]:
+            button = QPushButton(title)
+            button.clicked.connect(callback)
+            jobs_layout.addWidget(button)
+        self.jobs = QTreeWidget()
+        self.jobs.setHeaderLabels(["Operation", "Status"])
+        self.jobs.itemClicked.connect(self.select_job)
+        jobs_layout.addWidget(self.jobs)
+        self.dock("Simulation jobs", job_panel, Qt.DockWidgetArea.RightDockWidgetArea)
+        self.console = QPlainTextEdit()
+        self.console.setReadOnly(True)
+        self.console.setMaximumBlockCount(5000)
+        self.console.setFont(QFont("monospace", 10))
+        self.dock(
+            "Logs and installation output", self.console, Qt.DockWidgetArea.BottomDockWidgetArea
+        )
+        self.statusBar().showMessage("Disconnected")
+        self.setStyleSheet("""
+            QMainWindow { background: #f3f5f7; }
+            QToolBar { spacing: 8px; padding: 8px; background: #e8eef3; }
+            QDockWidget::title { background: #dce7ef; padding: 7px; }
+            QPushButton { padding: 6px 10px; }
+            QTreeWidget, QPlainTextEdit { background: #fff; }
+        """)
+
+    def dock(self, name, widget, area):
+        dock = QDockWidget(name, self)
+        dock.setObjectName(name)
+        dock.setWidget(widget)
+        self.addDockWidget(area, dock)
+
+    def log(self, text):
+        self.console.moveCursor(self.console.textCursor().MoveOperation.End)
+        self.console.insertPlainText(text)
+        self.console.ensureCursorVisible()
+
+    def report_error(self, message):
+        self.polling = False
+        self.data_polling = False
+        self.editor.setReadOnly(self.current_file is None)
+        self.log("\n" + message + "\n")
+        self.statusBar().showMessage(message, 15000)
+
+    def request(self, action, **params):
+        if not self.remote or not self.remote.isRunning():
+            self.report_error("Connect to a server first")
+            return
+        if action == "read_file":
+            self.loading_path = params["path"]
+            self.editor.setReadOnly(True)
+            self.editor.document().setModified(False)
+        if action == "entry" and params.get("value") is not None:
+            self.editor.setReadOnly(True)
+        self.remote.submit(action, **params)
+
+    def connect_server(self):
+        if self.remote and self.remote.isRunning():
+            self.report_error("Disconnect the current server before connecting another")
+            return
+        dialog = ConnectionDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        settings = dialog.settings()
+        if not settings["host"]:
+            return
+        self.remote = Remote(settings, self.local_state)
+        self.remote.connected.connect(self.on_connected)
+        self.remote.result.connect(self.on_result)
+        self.remote.output.connect(self.log)
+        self.remote.error.connect(self.report_error)
+        self.remote.prompt.connect(self.answer_prompt)
+        self.remote.disconnected.connect(self.on_disconnected)
+        self.statusBar().showMessage("Connecting and checking remote agent…")
+        self.remote.start()
+
+    def answer_prompt(self, title, message, password):
+        if password:
+            value, accepted = QInputDialog.getText(
+                self, title, message, QLineEdit.EchoMode.Password
+            )
+            self.remote.answer(value if accepted else None)
+        else:
+            accepted = QMessageBox.question(self, title, message) == QMessageBox.StandardButton.Yes
+            self.remote.answer("yes" if accepted else None)
+
+    def on_connected(self, info):
+        self.info = info
+        foam = info["openfoam"]
+        description = f"OpenFOAM {foam.get('version')}" if foam.get("found") else "OpenFOAM missing"
+        self.statusBar().showMessage(f"Connected · {description} · {info['workspace']}")
+        self.request("cases")
+        if self.case:
+            self.request("files", case=self.case)
+            self.request("jobs", case=self.case)
+        if not foam.get("found") or foam.get("version") != foam.get("target"):
+            QTimer.singleShot(0, self.install_openfoam)
+
+    def disconnect_server(self):
+        if self.remote:
+            self.remote.stop()
+
+    def on_disconnected(self):
+        self.polling = False
+        self.data_polling = False
+        self.statusBar().showMessage("Disconnected · remote jobs continue running")
+
+    def install_openfoam(self):
+        if not self.info:
+            self.report_error("Connect to inspect the server before installing")
+            return
+        plan = self.info["installation"]
+        if not plan["supported"]:
+            self.report_error(
+                "Automatic installation supports Debian and Ubuntu. Configure an existing bashrc on this OS."
+            )
+            return
+        message = (
+            f"Install Foundation OpenFOAM {plan['release']} on {plan['distribution']}?\n\n"
+            f"{plan['description']}\n\n"
+            "Sudo authentication will be requested here when needed.\n"
+            f"Output will be saved on the server to\n{self.info['install_log']}"
+        )
+        if (
+            QMessageBox.question(self, "Install OpenFOAM", message)
+            == QMessageBox.StandardButton.Yes
+        ):
+            self.request("install")
+
+    def configure_openfoam(self):
+        path, accepted = QInputDialog.getText(
+            self, "OpenFOAM environment", "Remote path to OpenFOAM etc/bashrc"
+        )
+        if accepted and path:
+            self.request("configure", bashrc=path)
+
+    def save_install_log(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save installation log", "OpenFoamInstallLog.txt"
+        )
+        if path:
+            self.request("install_log", local=path)
+
+    def new_case(self):
+        self.create_case("tutorial")
+
+    def import_case(self):
+        source, accepted = QInputDialog.getText(
+            self, "Import case", "Existing remote case directory to copy"
+        )
+        if accepted and source:
+            self.create_case(source)
+
+    def create_case(self, source):
+        name, accepted = QInputDialog.getText(self, "Create case", "Case name")
+        if accepted and name:
+            self.request("create_case", name=name, source=source)
+
+    def may_discard(self):
+        if not self.editor.document().isModified():
+            return True
+        return (
+            QMessageBox.question(self, "Unsaved case file", "Discard unsaved edits?")
+            == QMessageBox.StandardButton.Yes
+        )
+
+    def choose_item(self, item, column):
+        value = item.data(0, Qt.ItemDataRole.UserRole)
+        if not value or not self.may_discard():
+            return
+        case, path = value
+        if case != self.case:
+            self.case = case
+            self.current_job = None
+            self.data_file = None
+            self.current_file = None
+            self.editor.clear()
+            self.editor.setReadOnly(True)
+            self.editor.document().setModified(False)
+            self.request("files", case=case)
+            self.request("jobs", case=case)
+        if path:
+            self.request("read_file", case=case, path=path)
+
+    def refresh(self):
+        self.request("cases")
+        if self.case:
+            self.request("files", case=self.case)
+            self.request("jobs", case=self.case)
+
+    def show_file(self, data, path):
+        self.current_file = path
+        self.file_revision = data["revision"]
+        self.file_label.setText(f"{self.case} / {path}")
+        self.editor.setPlainText(data["text"])
+        self.editor.setReadOnly(False)
+        self.editor.document().setModified(False)
+        self.tabs.setCurrentIndex(1)
+
+    def save_file(self):
+        if self.case and self.current_file:
+            self.request(
+                "save_file",
+                case=self.case,
+                path=self.current_file,
+                text=self.editor.toPlainText(),
+                expected_revision=self.file_revision,
+                validate=self.validate.isChecked(),
+            )
+
+    def new_file(self):
+        if not self.case or not self.may_discard():
+            return
+        path, accepted = QInputDialog.getText(
+            self, "New case file", "Relative path, for example system/functions"
+        )
+        if accepted and path:
+            self.current_file = path
+            self.file_revision = None
+            self.file_label.setText(f"{self.case} / {path}")
+            self.editor.clear()
+            self.editor.setReadOnly(False)
+            self.editor.document().setModified(True)
+            self.tabs.setCurrentIndex(1)
+
+    def read_entry(self):
+        if self.current_file:
+            self.request(
+                "entry", case=self.case, path=self.current_file, key=self.entry_key.currentText()
+            )
+
+    def set_entry(self):
+        if self.editor.document().isModified():
+            self.report_error("Save or reload the file before setting a dictionary entry")
+            return
+        if self.current_file:
+            self.request(
+                "entry",
+                case=self.case,
+                path=self.current_file,
+                key=self.entry_key.currentText(),
+                value=self.entry_value.text(),
+                expected_revision=self.file_revision,
+            )
+
+    def start_job(self):
+        if not self.case:
+            self.report_error("Select a case first")
+            return
+        if self.editor.document().isModified():
+            self.report_error("Save your case-file edits before starting an operation")
+            return
+        operation = self.operation.currentText()
+        arguments = None
+        if self.operation.findText(operation) < 0:
+            try:
+                arguments = shlex.split(operation)
+            except ValueError as error:
+                self.report_error(str(error))
+                return
+            operation = "custom"
+        self.request(
+            "start_job",
+            case=self.case,
+            operation=operation,
+            arguments=arguments,
+            fields=self.export_fields.text().split(),
+            surface_only=self.surface_only.isChecked(),
+            request_id=str(uuid.uuid4()),
+            processes=self.processes.value(),
+        )
+
+    def graceful_stop(self):
+        if self.case:
+            self.request("graceful_stop", case=self.case)
+
+    def cancel_job(self):
+        if self.current_job:
+            self.request("cancel", job=self.current_job)
+
+    def select_job(self, item, column):
+        identifier = item.data(0, Qt.ItemDataRole.UserRole)
+        if identifier != self.current_job:
+            self.current_job = identifier
+            self.job_offsets[identifier] = 0
+            self.monitor = Monitor()
+            self.plot.clear()
+            self.curves.clear()
+
+    def poll(self):
+        if self.remote and self.remote.isRunning() and self.current_job and not self.polling:
+            self.polling = True
+            self.request(
+                "watch", job=self.current_job, offset=self.job_offsets.get(self.current_job, 0)
+            )
+        if self.remote and self.remote.isRunning() and self.data_file and not self.data_polling:
+            self.data_polling = True
+            self.request("tail_file", case=self.case, path=self.data_file, offset=self.data_offset)
+
+    def monitor_data_file(self):
+        path = self.selected_path()
+        if path:
+            self.data_file = path
+            self.data_offset = 0
+            self.data_monitor = TableMonitor()
+            self.data_plot.clear()
+            self.data_curves.clear()
+            self.tabs.setCurrentIndex(3)
+
+    def workspace_changed(self, name):
+        self.tabs.setCurrentIndex(
+            {"Setup": 1, "Mesh": 0, "Run": 2, "Monitor": 2, "Results": 0, "Export": 0}.get(name, 0)
+        )
+        operation = {"Mesh": "blockMesh", "Run": "solve", "Export": "export"}.get(name)
+        if operation:
+            self.operation.setCurrentText(operation)
+
+    def selected_path(self):
+        item = self.files.currentItem()
+        value = item.data(0, Qt.ItemDataRole.UserRole) if item else None
+        return value[1] if value and value[0] == self.case else None
+
+    def download_file(self):
+        path = self.selected_path()
+        if path:
+            local, _ = QFileDialog.getSaveFileName(self, "Download case file", Path(path).name)
+            if local:
+                self.request("download", case=self.case, path=path, local=local)
+
+    def view_remote(self):
+        path = self.selected_path()
+        if not path:
+            self.report_error("Select a geometry or VTK file in the case browser")
+            return
+        directory = self.local_state / "cache" / str(uuid.uuid4())
+        directory.mkdir(parents=True)
+        self.request("download", case=self.case, path=path, local=str(directory / Path(path).name))
+
+    def upload_geometry(self):
+        if not self.case:
+            self.report_error("Select a case first")
+            return
+        local, _ = QFileDialog.getOpenFileName(
+            self,
+            "Upload geometry",
+            filter="Geometry (*.stl *.obj *.ply *.vtk *.vtp);;All files (*)",
+        )
+        if local:
+            self.request(
+                "upload",
+                case=self.case,
+                path="constant/triSurface/" + Path(local).name,
+                local=local,
+            )
+
+    def download_export(self):
+        if self.case:
+            directory = self.local_state / "cache" / str(uuid.uuid4())
+            directory.mkdir(parents=True)
+            self.request(
+                "download",
+                case=self.case,
+                path="foamdesk-export.zip",
+                local=str(directory / "foamdesk-export.zip"),
+            )
+
+    def open_local(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Open geometry or simulation data",
+            filter="VTK and geometry (*.vtk *.vtu *.vtp *.vtm *.foam *.stl *.obj *.ply);;All files (*)",
+        )
+        if path:
+            self.render(path)
+
+    def render(self, path):
+        try:
+            import pyvista as pv
+            from pyvistaqt import QtInteractor
+
+            dataset = pv.read(path)
+            if isinstance(dataset, pv.MultiBlock):
+                dataset = dataset.combine()
+            self.dataset = dataset
+            if self.plotter is None:
+                self.viewer_hint.hide()
+                self.plotter = QtInteractor(self.viewer)
+                self.viewer_layout.addWidget(self.plotter.interactor, 1)
+                self.plotter.set_background("#edf2f5")
+                self.plotter.add_axes()
+            self.color_field.blockSignals(True)
+            self.color_field.clear()
+            self.color_field.addItems(["Solid color", *dataset.array_names])
+            self.color_field.blockSignals(False)
+            self.color_changed("Solid color")
+            self.plotter.reset_camera()
+            self.tabs.setCurrentIndex(0)
+            self.statusBar().showMessage(str(path))
+        except Exception as error:
+            self.report_error(f"Visualization failed: {error}")
+
+    def color_changed(self, name):
+        if self.plotter is None or not hasattr(self, "dataset"):
+            return
+        camera = self.plotter.camera_position
+        self.plotter.clear()
+        if name == "Solid color":
+            self.plotter.add_mesh(self.dataset, color="#8fb9ca")
+        else:
+            self.plotter.add_mesh(self.dataset, scalars=name, show_scalar_bar=True)
+        self.plotter.camera_position = camera
+
+    def on_result(self, action, envelope):
+        request, data = envelope["request"], envelope["data"]
+        if request.get("case") and request["case"] != self.case:
+            return
+        if action in {"install", "configure"}:
+            self.on_connected(data)
+        elif action == "cases":
+            existing = {
+                self.files.topLevelItem(i).text(0) for i in range(self.files.topLevelItemCount())
+            }
+            for name in data:
+                if name not in existing:
+                    node = QTreeWidgetItem([name])
+                    node.setData(0, Qt.ItemDataRole.UserRole, (name, None))
+                    self.files.addTopLevelItem(node)
+        elif action == "create_case":
+            self.case = request["name"]
+            self.current_file = None
+            self.current_job = None
+            self.data_file = None
+            self.editor.clear()
+            self.editor.document().setModified(False)
+            self.refresh()
+        elif action == "files":
+            for index in range(self.files.topLevelItemCount()):
+                node = self.files.topLevelItem(index)
+                if node.text(0) == self.case:
+                    node.takeChildren()
+                    for file in data:
+                        child = QTreeWidgetItem([file["path"]])
+                        child.setData(0, Qt.ItemDataRole.UserRole, (self.case, file["path"]))
+                        node.addChild(child)
+                    node.setExpanded(True)
+        elif action == "read_file":
+            if request["path"] == self.loading_path and not self.editor.document().isModified():
+                self.show_file(data, request["path"])
+        elif action == "save_file":
+            if request["path"] == self.current_file:
+                self.file_revision = data["revision"]
+                if self.editor.toPlainText() == request["text"]:
+                    self.editor.document().setModified(False)
+        elif action == "entry":
+            if "value" in data:
+                self.entry_value.setText(data["value"])
+            elif request["path"] == self.current_file:
+                self.show_file(data, request["path"])
+        elif action == "start_job":
+            self.current_job = data["id"]
+            self.job_offsets[self.current_job] = 0
+            self.monitor = Monitor()
+            self.plot.clear()
+            self.curves.clear()
+            self.jobs.clear()
+            item = QTreeWidgetItem([data["operation"], data["status"]])
+            item.setData(0, Qt.ItemDataRole.UserRole, data["id"])
+            self.jobs.addTopLevelItem(item)
+            self.request("jobs", case=self.case)
+        elif action == "jobs":
+            self.jobs.clear()
+            for record in data:
+                item = QTreeWidgetItem([record["operation"], record["status"]])
+                item.setData(0, Qt.ItemDataRole.UserRole, record["id"])
+                self.jobs.addTopLevelItem(item)
+            if data and not self.current_job:
+                self.current_job = data[0]["id"]
+        elif action == "watch":
+            self.polling = False
+            if request["job"] != self.current_job:
+                return
+            self.job_offsets[self.current_job] = data["offset"]
+            if data["text"]:
+                self.log(data["text"])
+                for index, (name, samples) in enumerate(self.monitor.feed(data["text"]).items()):
+                    if name not in self.curves:
+                        color = QColor.fromHsv((index * 79) % 360, 200, 165)
+                        self.curves[name] = self.plot.plot(name=name, pen=color)
+                    x, y = zip(*samples)
+                    self.curves[name].setData(x, y)
+            for index in range(self.jobs.topLevelItemCount()):
+                item = self.jobs.topLevelItem(index)
+                if item.data(0, Qt.ItemDataRole.UserRole) == self.current_job:
+                    item.setText(1, data["job"]["status"])
+        elif action == "tail_file":
+            self.data_polling = False
+            if request["path"] != self.data_file:
+                return
+            self.data_offset = data["offset"]
+            if data["reset"]:
+                self.data_monitor = TableMonitor()
+                self.data_plot.clear()
+                self.data_curves.clear()
+            for index, (name, samples) in enumerate(self.data_monitor.feed(data["text"]).items()):
+                if name not in self.data_curves:
+                    color = QColor.fromHsv((index * 79) % 360, 200, 165)
+                    self.data_curves[name] = self.data_plot.plot(name=name, pen=color)
+                x, y = zip(*samples)
+                self.data_curves[name].setData(x, y)
+        elif action == "upload":
+            self.refresh()
+        elif action == "download":
+            path = Path(data)
+            if path.suffix == ".zip":
+                try:
+                    with zipfile.ZipFile(path) as archive:
+                        for name in archive.namelist():
+                            if (
+                                not (path.parent / name)
+                                .resolve()
+                                .is_relative_to(path.parent.resolve())
+                            ):
+                                raise ValueError("Archive contains an invalid path")
+                        archive.extractall(path.parent)
+                    candidates = (
+                        sorted(path.parent.rglob("*.vtm"))
+                        or sorted(path.parent.rglob("*.vtk"))
+                        or sorted(path.parent.rglob("*.vtu"))
+                    )
+                    if candidates:
+                        self.render([str(candidate) for candidate in candidates])
+                    else:
+                        self.report_error(
+                            f"Export downloaded to {path.parent}, but has no supported VTK dataset"
+                        )
+                except Exception as error:
+                    self.report_error(str(error))
+            elif path.suffix.lower() in {
+                ".vtk",
+                ".vtu",
+                ".vtp",
+                ".vtm",
+                ".stl",
+                ".obj",
+                ".ply",
+                ".foam",
+            }:
+                self.render(str(path))
+            else:
+                self.log(f"\nDownloaded {path}\n")
+        elif action == "install_log":
+            self.log(f"\nInstallation log saved to {data}\n")
+        elif action == "graceful_stop":
+            self.log(
+                "\nRequested stopAt writeNow. The solver must support runtime dictionary rereading.\n"
+            )
+
+    def closeEvent(self, event):
+        if not self.may_discard():
+            event.ignore()
+            return
+        if self.remote and self.remote.isRunning():
+            self.remote.answer(None)
+            self.remote.stop()
+            if not self.remote.wait(5000):
+                self.report_error("Waiting for SSH shutdown. Close the window again shortly.")
+                event.ignore()
+                return
+        if self.plotter:
+            self.plotter.close()
+        event.accept()
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName("FoamDesk")
+    window = Window()
+    window.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

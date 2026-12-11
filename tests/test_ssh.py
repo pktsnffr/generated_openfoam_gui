@@ -1,0 +1,158 @@
+"""Exercise production deployment, forwarding, authentication and reconnect locally."""
+
+import asyncio
+import os
+import shlex
+
+import asyncssh
+
+from foamdesk.client.transport import Remote
+from foamdesk.server.runtime import AUTH_PROMPT
+
+
+def test_deploy_and_reconnect_over_key_authenticated_ssh(tmp_path):
+    asyncio.run(ssh_scenario(tmp_path))
+
+
+async def ssh_scenario(tmp_path):
+    key = asyncssh.generate_private_key("ssh-ed25519")
+    client_key = asyncssh.generate_private_key("ssh-ed25519")
+    home = tmp_path / "remote-home"
+    home.mkdir()
+
+    class Server(asyncssh.SSHServer):
+        def begin_auth(self, username):
+            return True
+
+        def public_key_auth_supported(self):
+            return True
+
+        def validate_public_key(self, username, public):
+            return public == client_key.convert_to_public()
+
+        def connection_requested(self, dest_host, dest_port, orig_host, orig_port):
+            return dest_host == "127.0.0.1"
+
+    class SFTP(asyncssh.SFTPServer):
+        def realpath(self, path):
+            if path in {b".", b""}:
+                return os.fsencode(home)
+            return super().realpath(path)
+
+    async def execute(channel):
+        environment = dict(os.environ)
+        environment.update(PIP_CACHE_DIR=str(home / ".cache"))
+        process = await asyncio.create_subprocess_shell(
+            channel.command,
+            cwd=home,
+            env=environment,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+
+        async def input_pump():
+            while data := await channel.stdin.read(4096):
+                process.stdin.write(data.encode())
+                await process.stdin.drain()
+
+        pump = asyncio.create_task(input_pump())
+        try:
+            while data := await process.stdout.read(4096):
+                channel.stdout.write(data.decode(errors="replace"))
+            channel.exit(await process.wait())
+        finally:
+            pump.cancel()
+
+    server = await asyncssh.create_server(
+        Server,
+        "127.0.0.1",
+        0,
+        server_host_keys=[key],
+        process_factory=execute,
+        sftp_factory=SFTP,
+    )
+    port = server.get_port()
+    remote = Remote({"host": "127.0.0.1", "port": port}, tmp_path / "local")
+    remote.loop = asyncio.get_running_loop()
+    remote.lock = asyncio.Lock()
+    output = []
+    remote.output.connect(output.append)
+
+    async def answer(title, message, password=False):
+        return "test-auth-response" if password else "yes"
+
+    remote.ask = answer
+    try:
+        trusted = await remote.verify_host("127.0.0.1", port)
+        assert trusted == key.convert_to_public()
+        remote.connection = await asyncssh.connect(
+            "127.0.0.1",
+            port=port,
+            username="test",
+            client_keys=[client_key],
+            known_hosts=([trusted], [], []),
+            config=None,
+        )
+        remote.sftp = await remote.connection.start_sftp_client()
+        remote.state = str(home / ".local/share/foamdesk")
+        if os.environ.get("FOAMDESK_TEST_BASHRC"):
+            from foamdesk.server.runtime import atomic_json
+
+            state = home / ".local/share/foamdesk"
+            state.mkdir(parents=True)
+            atomic_json(state / "config.json", {"bashrc": os.environ["FOAMDESK_TEST_BASHRC"]})
+        await remote.deploy()
+        hello = await remote.rpc("hello")
+        assert hello["protocol"] == 1
+        first_pid = remote.endpoint["pid"]
+
+        command = "printf '%s\\n' " + shlex.quote(AUTH_PROMPT)
+        command += (
+            "; read -r answer; test \"$answer\" = test-auth-response; printf 'authenticated\\n'"
+        )
+        await remote.stream(command)
+        assert "authenticated" in "".join(output)
+        assert "test-auth-response" not in "".join(output)
+
+        remote.socket.close(0)
+        remote.forward.close()
+        await remote.attach(remote.state + "/endpoint.json")
+        assert (await remote.rpc("hello"))["workspace"] == hello["workspace"]
+        assert remote.endpoint["pid"] == first_pid
+
+        await remote.socket.send_json({"token": "wrong", "method": "hello"})
+        assert not (await remote.socket.recv_json())["ok"]
+        await remote.socket.send(b"malformed json")
+        assert not (await remote.socket.recv_json())["ok"]
+        assert await remote.rpc("cases") == []
+        if os.environ.get("FOAMDESK_TEST_BASHRC"):
+            import uuid
+
+            await remote.rpc("create_case", name="through-ssh")
+            job = await remote.rpc(
+                "start_job", case="through-ssh", operation="blockMesh", request_id=str(uuid.uuid4())
+            )
+            for attempt in range(100):
+                result = await remote.rpc("watch", job=job["id"])
+                if result["job"]["status"] not in {"queued", "running"}:
+                    break
+                await asyncio.sleep(0.2)
+            assert result["job"]["status"] == "completed", result["text"]
+            assert "Mesh Information" in result["text"] or "End" in result["text"]
+    finally:
+        if remote.socket:
+            try:
+                await remote.rpc("shutdown", timeout=3)
+            except (ValueError, OSError):
+                pass
+            remote.socket.close(0)
+        if remote.context:
+            remote.context.term()
+        if remote.forward:
+            remote.forward.close()
+        if remote.connection:
+            remote.connection.close()
+            await remote.connection.wait_closed()
+        server.close()
+        await server.wait_closed()
