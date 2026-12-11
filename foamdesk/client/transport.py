@@ -1,13 +1,17 @@
 """SSH deployment and serialized ZMQ requests on a dedicated asyncio thread."""
 
 import asyncio
+import gzip
 import hashlib
 import json
+import posixpath
 import shlex
+import shutil
 import sys
 import uuid
 import warnings
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from xml.etree import ElementTree
 
 import asyncssh
 import zmq
@@ -17,6 +21,7 @@ from PySide6.QtCore import QThread, Signal
 from foamdesk.server.runtime import AUTH_PROMPT, PROTOCOL_VERSION
 
 PROFILE_FIELDS = ("host", "port", "user", "key")
+VTK_COLLECTIONS = {".vtm", ".pvd", ".pvtu", ".pvtp", ".pvts", ".pvtr", ".pvti"}
 
 
 class Remote(QThread):
@@ -311,12 +316,54 @@ class Remote(QThread):
                 await self.sftp.remove(temporary)
 
     async def download(self, remote, local):
+        Path(local).parent.mkdir(parents=True, exist_ok=True)
         temporary = Path(f"{local}.{uuid.uuid4().hex}.partial")
         try:
             await self.sftp.get(remote, temporary)
             temporary.replace(local)
         finally:
             temporary.unlink(missing_ok=True)
+
+    async def download_result(self, case, path, local):
+        local = Path(local)
+        root = local.parents[len(PurePosixPath(path).parts) - 1].resolve()
+        pending = [path]
+        seen = set()
+        while pending:
+            relative = pending.pop()
+            if relative in seen:
+                continue
+            seen.add(relative)
+            destination = root.joinpath(*PurePosixPath(relative).parts).resolve()
+            if not destination.is_relative_to(root):
+                raise ValueError("VTK result references a file outside its case")
+            info = await self.rpc("transfer_path", case=case, path=relative)
+            await self.download(info["path"], destination)
+            if destination.suffix.lower() in VTK_COLLECTIONS:
+                for node in ElementTree.parse(destination).iter():
+                    reference = {"DataSet": node.get("file"), "Piece": node.get("Source")}.get(
+                        node.tag
+                    )
+                    if not reference:
+                        continue
+                    resolved = posixpath.normpath(
+                        posixpath.join(posixpath.dirname(relative), reference)
+                    )
+                    if (
+                        PurePosixPath(resolved).is_absolute()
+                        or resolved == ".."
+                        or resolved.startswith("../")
+                        or ":" in reference
+                        or "\\" in reference
+                    ):
+                        raise ValueError("VTK result references a file outside its case")
+                    pending.append(resolved)
+        if local.suffix.lower() == ".gz":
+            expanded = local.with_suffix("")
+            with gzip.open(local, "rb") as source, expanded.open("wb") as target:
+                shutil.copyfileobj(source, target)
+            local = expanded
+        return str(local)
 
     def new_socket(self):
         if self.socket:
@@ -359,11 +406,15 @@ class Remote(QThread):
                 result = await self.rpc("hello")
             elif action in {"download", "upload"}:
                 local = params.pop("local")
-                info = await self.rpc("transfer_path", upload=action == "upload", **params)
-                if action == "download":
-                    await self.download(info["path"], local)
+                view = params.pop("view", False)
+                if view:
+                    local = await self.download_result(params["case"], params["path"], local)
                 else:
-                    await self.upload(local, info["path"], replace=True)
+                    info = await self.rpc("transfer_path", upload=action == "upload", **params)
+                    if action == "download":
+                        await self.download(info["path"], local)
+                    else:
+                        await self.upload(local, info["path"], replace=True)
                 result = local
             elif action == "install_log":
                 await self.download(self.state + "/OpenFoamInstallLog.txt", params["local"])

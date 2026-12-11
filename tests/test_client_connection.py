@@ -2,7 +2,7 @@ import warnings
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from PySide6.QtCore import QSettings, QStandardPaths
+from PySide6.QtCore import QSettings, QStandardPaths, Qt
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from foamdesk.client import transport
@@ -84,3 +84,84 @@ def test_install_connects_first_and_successful_connection_restores_profile(tmp_p
     assert not window.install_in_progress
     window.remote = None
     window.close()
+
+
+def test_case_tree_monitor_and_job_advancement_keep_solver_history(tmp_path, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setattr(QStandardPaths, "writableLocation", lambda _: str(tmp_path))
+    app = QApplication.instance() or QApplication([])
+    window = Window()
+    window.select_case("example")
+    window.info = {"workspace": "/cases"}
+    window.request = Mock()
+    data_path = "postProcessing/probes/0/U"
+    entries = [
+        {"path": "constant/geometry", "directory": True},
+        {"path": "constant/geometry/body.stl.gz"},
+        {"path": "postProcessing/probes/0", "directory": True},
+        {"path": "2.5", "directory": True},
+        {"path": "2.5/U"},
+        {"path": data_path},
+    ]
+    window.on_result("cases", {"request": {}, "data": ["example"]})
+    window.update_case_tree("example", entries)
+    root = window.files.topLevelItem(0)
+    outputs = next(
+        root.child(i) for i in range(root.childCount()) if root.child(i).text(0) == "postProcessing"
+    )
+    outputs.setExpanded(True)
+    data_item = outputs.child(0).child(0).child(0)
+    assert data_item.data(0, Qt.ItemDataRole.UserRole) == ("example", data_path, False)
+    window.files.setCurrentItem(data_item)
+    window.update_case_tree("example", entries)
+    assert window.selected_path() == data_path
+    window.monitor_data_file()
+    window.poll()
+    window.request.assert_called_with("tail_file", case="example", path=data_path, offset=0)
+    window.on_result(
+        "tail_file",
+        {
+            "request": {"case": "example", "path": data_path, "offset": 0},
+            "data": {"offset": 20, "reset": False, "text": "0,1,2\n1,3,4\n"},
+        },
+    )
+    assert list(window.data_curves["Column 1"].getData()[1]) == [1, 3]
+    assert window.result_time.findData("2.5") >= 0
+    time_node = next(
+        root.child(i) for i in range(root.childCount()) if root.child(i).text(0) == "2.5"
+    )
+    window.files.setCurrentItem(time_node.child(0))
+    window.workspace_changed("Results")
+    window.use_selected_field()
+    assert window.operation.currentText() == "postprocess"
+    assert window.result_time.currentData() == "2.5"
+    assert window.export_fields.text() == "U"
+    window.operation.setCurrentText("blockMesh")
+    window.advance_operation({"operation": "blockMesh", "cpus": 2})
+    assert window.operation.currentText() == "decompose"
+
+    window.operation.setCurrentText("solve")
+    job = {"id": "solver", "case": "example", "operation": "solve", "status": "running", "cpus": 2}
+    window.on_result("start_job", {"request": {"case": "example"}, "data": job})
+
+    def log_chunk(offset, status, step, done):
+        window.on_result(
+            "watch",
+            {
+                "request": {"job": "solver", "offset": offset},
+                "data": {
+                    "job": {**job, "status": status},
+                    "offset": offset + 100,
+                    "done": done,
+                    "text": f"Time = {step}s\nSolving for p, Initial residual = 0.1\n",
+                },
+            },
+        )
+
+    log_chunk(0, "running", 0.1, False)
+    log_chunk(100, "completed", 0.4, True)
+    assert window.operation.currentText() == "reconstruct"
+    window.watch_job("another-job", "reconstruct")
+    assert list(window.curves["p"].getData()[0]) == [1, 2]
+    window.close()
+    app.processEvents()

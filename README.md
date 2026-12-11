@@ -90,39 +90,52 @@ entry automatically.
 
 ## Prepare, run and inspect a case
 
-1. Select **New tutorial case** to copy the installed release's
-   `incompressibleFluid/pitzDailySteady` case. **Import remote case** copies an
-   existing case into the workspace.
-2. Select a case and its files in the browser. Set parameters in the full-file
-   editor or use the dictionary-entry control, then save to the server.
-3. Choose `blockMesh` and **Start operation**, then run `checkMesh`.
-4. Choose `solve` to run `foamRun`. The job log and residual plots update while
-   the simulation runs. A job can be reselected after reconnecting to replay its
-   saved output.
+1. Select **New tutorial case** and pick a case from the server's installed
+   OpenFOAM tutorials. Tutorial paths include the solver or example category.
+   Some tutorials need preparation from their `Allrun` instructions. **Import
+   remote case** copies an existing case into the workspace.
+2. Expand folders in the case browser. Edit dictionaries in the text editor and
+   upload surfaces to `constant/geometry`. Cases with an existing legacy
+   `constant/triSurface` folder keep using it. The tree also exposes the
+   generated mesh in `constant/polyMesh` and any processor or time folders.
+3. Set **CPUs**, choose `blockMesh`, and select **Start operation**. For one CPU,
+   the order is `blockMesh`, `snappyHexMesh` when configured, `checkMesh`, and
+   `solve`. For multiple CPUs, `decompose` comes before the parallel mesh and
+   solver steps, and `reconstruct` follows the solve. Each successful operation
+   selects the next applicable operation. Select **Start operation** to run it.
+4. During `solve` or `restart`, the residual plot adds the first initial residual
+   for each field at each solver iteration. Selecting a mesh or export job keeps
+   the solver plot visible. Reselect a solver job to see its history or reconnect
+   to replay the server log.
 5. **Write and stop solver** sets `stopAt writeNow`. **Cancel selected job**
    terminates its process group. Choose `restart` to set `startFrom latestTime`
    and `stopAt endTime` before running again. Set a later `endTime` first.
-6. Choose `export` to run `foamToVTK -latestTime`. Select field names and whether
-   to export only boundary surfaces. **Download and view VTK export** transfers
-   the compressed export and opens it locally. Select a color field in the
-   viewport or load local geometry/VTK data directly.
+6. Run `postprocess` with a function such as `vorticity`, or leave the function
+   blank to use the case settings. Choose a result time and optional fields.
+   To use a field from the tree, select a file such as `2.5/U` and click **Use
+   selected result field**. The `export` operation uses the same time and field
+   controls and can limit the VTK export to boundary surfaces. **Download and
+   view VTK export** transfers the compressed export and opens it locally.
 
-Other built-in operations include `snappyHexMesh`, `decompose`, `reconstruct`
-and `postprocess`. The operation box also accepts an executable and arguments,
-for example `foamPostProcess -func vorticity -latestTime`. Arguments are passed
-as executable arguments. Shell syntax is available through an explicit
-`bash -c` invocation if the account owner needs it.
+For a parallel case, FoamDesk creates a `scotch` decomposition dictionary when
+needed and uses the CPU setting for `numberOfSubdomains`. Starting a parallel
+job on an undecomposed mesh runs `decomposePar` first. Existing partitions are
+reused when they match. If the CPU count changes, reconstruct any results you
+want to keep before explicitly running `decompose` to replace the processor
+directories. Reconstruct the latest result before serial post-processing or
+exporting a decomposed case.
 
-For parallel solving, set `numberOfSubdomains` in `system/decomposeParDict`, run
-`decompose`, and select the matching MPI rank count before `solve` or
-`snappyHexMesh`. Parallel rank counts are checked against the dictionary.
-Reconstruct the latest time before exporting a decomposed case.
+The operation box also accepts an executable and arguments, for example
+`foamPostProcess -func vorticity -latestTime`. Shell syntax is available through
+an explicit `bash -c` invocation if the account owner needs it.
 
 For probes, forces and other function-object tables, configure the function
-object in the case, refresh the browser, select its output file, and choose
-**Monitor selected data file**. Time is taken from the first column, and scalar
-or vector components are plotted from the remaining columns. This supports
-incremental replay and detects file truncation when monitoring a restarted run.
+object in the case and expand its output folder under `postProcessing`. Double-click
+a data table or select it and click **Monitor selected data file**. Time is taken
+from the first column, and scalar or vector components are plotted from the
+remaining columns. Double-click a supported geometry or VTK file to view it.
+The viewer fetches the relative files referenced by a VTK collection. Use
+**Download selected file** to save the selected file directly.
 
 ## Parameter editing
 
@@ -149,7 +162,7 @@ the next appropriate meshing or solver operation.
 
 The text editor handles files up to 2 MiB. Large field arrays and binary data
 can be downloaded and visualized. The browser currently bounds listings at
-20,000 files per case.
+20,000 entries per case.
 
 ## Connection and data behavior
 
@@ -169,9 +182,9 @@ Launch requests carry retry identifiers to prevent duplicate jobs.
 The local cache is stored in Qt's application data directory. Server registration,
 scheduled cluster jobs and remote VTK rendering are future extensions. The current
 prototype operates directly on the SSH host and supports one active operation
-per case. Installers, cross-platform packaging and MPI execution require further
-validation on the deployment targets. Linux serial OpenFOAM 14 operation and
-Qt/VTK rendering have been exercised in this workspace.
+per case. Linux serial and two-CPU OpenFOAM 14 operation and Qt/VTK rendering
+have been exercised in this workspace. Installers and cross-platform packaging
+require further validation on the deployment targets.
 
 ## Validation
 
@@ -201,3 +214,5 @@ logging.
 Release and installation references are maintained by the Foundation.
 [Download OpenFOAM](https://openfoam.org/download/)
 [Ubuntu installation](https://openfoam.org/download/14-ubuntu/)
+[OpenFOAM 14 case geometry](https://doc.cfd.direct/openfoam/user-guide-v14/snappyhexmesh)
+[OpenFOAM 14 parallel workflow](https://doc.cfd.direct/openfoam/user-guide-v14/running-applications-parallel)

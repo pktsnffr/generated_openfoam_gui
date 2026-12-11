@@ -1,11 +1,12 @@
 """FoamDesk desktop entry point."""
 
 import os
+import re
 import shlex
 import sys
 import uuid
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 os.environ.setdefault("QT_API", "pyside6")
 
@@ -30,6 +31,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QSpinBox,
+    QStyle,
     QTabWidget,
     QToolBar,
     QTreeWidget,
@@ -38,8 +40,23 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .monitor import Monitor, TableMonitor
-from .transport import PROFILE_FIELDS, Remote
+from .monitor import JobLog, TableMonitor
+from .transport import PROFILE_FIELDS, VTK_COLLECTIONS, Remote
+
+JOB_ORDER = (
+    "blockMesh",
+    "decompose",
+    "snappyHexMesh",
+    "checkMesh",
+    "solve",
+    "restart",
+    "reconstruct",
+    "postprocess",
+    "export",
+)
+SOLVER_JOBS = {"solve", "restart"}
+VISUAL_TYPES = VTK_COLLECTIONS | {".vtk", ".vtu", ".vtp", ".stl", ".obj", ".ply"}
+TIME_FOLDER = re.compile(r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 
 
 class ConnectionDialog(QDialog):
@@ -97,9 +114,11 @@ class Window(QMainWindow):
         self.current_file = None
         self.file_revision = None
         self.current_job = None
-        self.job_offset = 0
-        self.monitor = Monitor()
-        self.polling = False
+        self.residual_job = None
+        self.workflow_job = None
+        self.job_logs = {}
+        self.pending_jobs = set()
+        self.case_paths = set()
         self.plotter = None
         self.curves = {}
         self.data_file = None
@@ -221,7 +240,7 @@ class Window(QMainWindow):
 
         self.plot = pg.PlotWidget(background="w")
         self.plot.addLegend()
-        self.plot.setLabel("bottom", "Simulation time")
+        self.plot.setLabel("bottom", "Solver iteration")
         self.plot.setLabel("left", "Initial residual")
         self.plot.setLogMode(y=True)
         self.plot.showGrid(x=True, y=True, alpha=0.2)
@@ -235,6 +254,7 @@ class Window(QMainWindow):
         self.files = QTreeWidget()
         self.files.setHeaderLabel("Cases and files")
         self.files.itemClicked.connect(self.choose_item)
+        self.files.itemDoubleClicked.connect(self.open_result)
         self.dock("Case browser", self.files, Qt.DockWidgetArea.LeftDockWidgetArea)
         workspaces = QListWidget()
         workspaces.addItems(["Setup", "Mesh", "Run", "Monitor", "Results", "Export"])
@@ -246,36 +266,36 @@ class Window(QMainWindow):
         jobs_layout = QVBoxLayout(job_panel)
         self.operation = QComboBox()
         self.operation.setEditable(True)
-        self.operation.addItems(
-            [
-                "blockMesh",
-                "snappyHexMesh",
-                "checkMesh",
-                "solve",
-                "restart",
-                "decompose",
-                "reconstruct",
-                "postprocess",
-                "export",
-            ]
-        )
+        self.operation.addItems(JOB_ORDER)
         self.operation.setToolTip(
             "Choose an operation or enter an OpenFOAM executable and arguments"
         )
         jobs_layout.addWidget(self.operation)
         self.processes = QSpinBox()
         self.processes.setRange(1, 256)
-        self.processes.setPrefix("MPI ranks  ")
+        self.processes.setPrefix("CPUs  ")
         self.processes.setToolTip(
-            "Set numberOfSubdomains in decomposeParDict and decompose before parallel runs"
+            "Number of CPUs to use for parallel meshing, mesh checks and solving"
         )
         jobs_layout.addWidget(self.processes)
+        self.result_time = QComboBox()
+        self.result_time.addItem("Latest result time", None)
+        self.result_time.setToolTip("Time folder to use for post-processing or VTK export")
+        jobs_layout.addWidget(self.result_time)
+        self.post_function = QLineEdit()
+        self.post_function.setPlaceholderText("Function, e.g. vorticity · blank uses case settings")
+        jobs_layout.addWidget(self.post_function)
         self.export_fields = QLineEdit()
-        self.export_fields.setPlaceholderText("Export fields, e.g. p U · blank includes all")
+        self.export_fields.setPlaceholderText("Result fields, e.g. p U")
         jobs_layout.addWidget(self.export_fields)
+        self.use_field = QPushButton("Use selected result field")
+        self.use_field.clicked.connect(self.use_selected_field)
+        jobs_layout.addWidget(self.use_field)
         self.surface_only = QCheckBox("Export boundary surfaces only")
         self.surface_only.setChecked(True)
         jobs_layout.addWidget(self.surface_only)
+        self.operation.currentTextChanged.connect(self.show_operation_options)
+        self.show_operation_options(self.operation.currentText())
         for title, callback in [
             ("Start operation", self.start_job),
             ("Write and stop solver", self.graceful_stop),
@@ -320,8 +340,10 @@ class Window(QMainWindow):
         self.console.ensureCursorVisible()
 
     def report_error(self, message):
-        self.polling = False
+        self.pending_jobs.clear()
         self.data_polling = False
+        if message.startswith("tail_file:"):
+            self.data_file = None
         if message.startswith("install:"):
             self.install_in_progress = False
         self.editor.setReadOnly(self.current_file is None)
@@ -409,7 +431,7 @@ class Window(QMainWindow):
             self.remote.stop()
 
     def on_disconnected(self):
-        self.polling = False
+        self.pending_jobs.clear()
         self.data_polling = False
         if self.info or self.statusBar().currentMessage().startswith("Connecting"):
             self.statusBar().showMessage("Disconnected · remote jobs continue running")
@@ -465,7 +487,7 @@ class Window(QMainWindow):
             self.request("install_log", local=path)
 
     def new_case(self):
-        self.create_case("tutorial")
+        self.request("tutorials")
 
     def import_case(self):
         source, accepted = QInputDialog.getText(
@@ -474,10 +496,10 @@ class Window(QMainWindow):
         if accepted and source:
             self.create_case(source)
 
-    def create_case(self, source):
+    def create_case(self, source, tutorial=None):
         name, accepted = QInputDialog.getText(self, "Create case", "Case name")
         if accepted and name:
-            self.request("create_case", name=name, source=source)
+            self.request("create_case", name=name, source=source, tutorial=tutorial)
 
     def may_discard(self):
         if not self.editor.document().isModified():
@@ -489,21 +511,51 @@ class Window(QMainWindow):
 
     def choose_item(self, item, column):
         value = item.data(0, Qt.ItemDataRole.UserRole)
-        if not value or not self.may_discard():
+        if not value:
             return
-        case, path = value
+        case, path, directory = value
+        read = path and not directory and not self.is_result(path)
+        if (read or case != self.case) and not self.may_discard():
+            return
         if case != self.case:
             self.select_case(case)
             self.request("files", case=case)
             self.request("jobs", case=case)
-        if path:
+        if read:
             self.request("read_file", case=case, path=path)
+
+    @staticmethod
+    def can_view(path):
+        path = path.lower()
+        return path.endswith(".stl.gz") or PurePosixPath(path).suffix in VISUAL_TYPES
+
+    def is_result(self, path):
+        return path.startswith(
+            ("postProcessing/", "VTK/", "constant/geometry/", "constant/triSurface/")
+        ) or self.can_view(path)
+
+    def open_result(self, item, column):
+        value = item.data(0, Qt.ItemDataRole.UserRole)
+        if not value or value[2] or value[0] != self.case:
+            return
+        path = value[1]
+        if self.can_view(path):
+            self.view_remote()
+        elif path.startswith("postProcessing/"):
+            self.monitor_data_file()
 
     def select_case(self, case):
         self.case = case
         self.current_file = self.loading_path = self.file_revision = self.data_file = None
         self.data_polling = False
-        self.watch_job(None)
+        self.current_job = self.residual_job = self.workflow_job = None
+        self.job_logs.clear()
+        self.pending_jobs.clear()
+        self.case_paths.clear()
+        self.result_time.clear()
+        self.result_time.addItem("Latest result time", None)
+        self.plot.clear()
+        self.curves.clear()
         self.jobs.clear()
         self.data_plot.clear()
         self.data_curves.clear()
@@ -598,7 +650,27 @@ class Window(QMainWindow):
             surface_only=self.surface_only.isChecked(),
             request_id=str(uuid.uuid4()),
             processes=self.processes.value(),
+            result_time=self.result_time.currentData(),
+            function=self.post_function.text().strip(),
         )
+
+    def show_operation_options(self, operation):
+        result_operation = operation in {"postprocess", "export"}
+        self.result_time.setVisible(result_operation)
+        self.export_fields.setVisible(result_operation)
+        self.use_field.setVisible(result_operation)
+        self.post_function.setVisible(operation == "postprocess")
+        self.surface_only.setVisible(operation == "export")
+
+    def use_selected_field(self):
+        path = self.selected_path()
+        parts = PurePosixPath(path).parts if path else ()
+        index = self.result_time.findData(parts[0]) if len(parts) == 2 else -1
+        if index < 0:
+            self.report_error("Select a field in a result time folder, such as 2.5/U")
+            return
+        self.result_time.setCurrentIndex(index)
+        self.export_fields.setText(parts[1].removesuffix(".gz"))
 
     def graceful_stop(self):
         if self.case:
@@ -609,46 +681,70 @@ class Window(QMainWindow):
             self.request("cancel", job=self.current_job)
 
     def select_job(self, item, column):
-        self.watch_job(item.data(0, Qt.ItemDataRole.UserRole))
-
-    def watch_job(self, identifier):
+        identifier = item.data(0, Qt.ItemDataRole.UserRole)
         if identifier != self.current_job:
-            self.current_job = identifier
-            self.job_offset = 0
-            self.monitor = Monitor()
+            history = self.job_logs.get(identifier)
+            self.console.setPlainText("".join(history.text) if history else "")
+        self.watch_job(identifier, item.text(0))
+
+    def watch_job(self, identifier, operation):
+        self.current_job = identifier
+        if operation in SOLVER_JOBS:
+            self.show_residual_job(identifier)
+
+    def show_residual_job(self, identifier):
+        if identifier != self.residual_job:
+            self.residual_job = identifier
             self.plot.clear()
             self.curves.clear()
+            history = self.job_logs.get(identifier)
+            if history:
+                self.plot_samples(self.plot, self.curves, history.residuals.series, symbols=True)
 
     def poll(self):
-        if self.info and self.current_job and not self.polling:
-            self.polling = True
-            self.request("watch", job=self.current_job, offset=self.job_offset)
+        if not self.info:
+            return
+        for identifier in dict.fromkeys((self.current_job, self.residual_job, self.workflow_job)):
+            if identifier and identifier not in self.pending_jobs:
+                history = self.job_logs.setdefault(identifier, JobLog())
+                if not history.done:
+                    self.pending_jobs.add(identifier)
+                    self.request("watch", job=identifier, offset=history.offset)
         if self.info and self.data_file and not self.data_polling:
             self.data_polling = True
             self.request("tail_file", case=self.case, path=self.data_file, offset=self.data_offset)
 
     def monitor_data_file(self):
         path = self.selected_path()
-        if path:
+        if not path:
+            self.report_error("Select a data file inside the case browser")
+        elif path != self.data_file:
             self.data_file = path
             self.data_offset = 0
             self.data_monitor = TableMonitor()
             self.data_plot.clear()
             self.data_curves.clear()
+        if path:
             self.tabs.setCurrentIndex(3)
+            self.statusBar().showMessage(f"Monitoring {path}")
 
     def workspace_changed(self, name):
         self.tabs.setCurrentIndex(
             {"Setup": 1, "Mesh": 0, "Run": 2, "Monitor": 2, "Results": 0, "Export": 0}.get(name, 0)
         )
-        operation = {"Mesh": "blockMesh", "Run": "solve", "Export": "export"}.get(name)
+        operation = {
+            "Mesh": "blockMesh",
+            "Run": "solve",
+            "Results": "postprocess",
+            "Export": "export",
+        }.get(name)
         if operation:
             self.operation.setCurrentText(operation)
 
     def selected_path(self):
         item = self.files.currentItem()
         value = item.data(0, Qt.ItemDataRole.UserRole) if item else None
-        return value[1] if value and value[0] == self.case else None
+        return value[1] if value and value[0] == self.case and not value[2] else None
 
     def download_file(self):
         path = self.selected_path()
@@ -659,12 +755,18 @@ class Window(QMainWindow):
 
     def view_remote(self):
         path = self.selected_path()
-        if not path:
+        if not path or not self.can_view(path):
             self.report_error("Select a geometry or VTK file in the case browser")
             return
         directory = self.local_state / "cache" / str(uuid.uuid4())
         directory.mkdir(parents=True)
-        self.request("download", case=self.case, path=path, local=str(directory / Path(path).name))
+        self.request(
+            "download",
+            case=self.case,
+            path=path,
+            local=str(directory.joinpath(*PurePosixPath(path).parts)),
+            view=True,
+        )
 
     def upload_geometry(self):
         if not self.case:
@@ -679,9 +781,14 @@ class Window(QMainWindow):
             self.request(
                 "upload",
                 case=self.case,
-                path="constant/triSurface/" + Path(local).name,
+                path=f"{self.geometry_folder()}/{Path(local).name}",
                 local=local,
             )
+
+    def geometry_folder(self):
+        if "constant/triSurface" in self.case_paths and "constant/geometry" not in self.case_paths:
+            return "constant/triSurface"
+        return "constant/geometry"
 
     def download_export(self):
         if self.case:
@@ -692,6 +799,7 @@ class Window(QMainWindow):
                 case=self.case,
                 path="foamdesk-export.zip",
                 local=str(directory / "foamdesk-export.zip"),
+                view=True,
             )
 
     def open_local(self):
@@ -740,13 +848,82 @@ class Window(QMainWindow):
             self.plotter.add_mesh(self.dataset, scalars=name, show_scalar_bar=True)
         self.plotter.camera_position = camera
 
-    def plot_samples(self, plot, curves, series):
+    def plot_samples(self, plot, curves, series, *, symbols=False):
         for index, (name, samples) in enumerate(series.items()):
             if name not in curves:
                 color = QColor.fromHsv((index * 79) % 360, 200, 165)
-                curves[name] = plot.plot(name=name, pen=color)
+                options = (
+                    {"symbol": "o", "symbolSize": 4, "symbolBrush": color, "symbolPen": None}
+                    if symbols
+                    else {}
+                )
+                curves[name] = plot.plot(name=name, pen=color, **options)
             x, y = zip(*samples)
             curves[name].setData(x, y)
+
+    def update_case_tree(self, name, entries):
+        nodes = self.files.findItems(name, Qt.MatchFlag.MatchExactly)
+        if not nodes:
+            return
+        root = nodes[0]
+        children = [root.child(i) for i in range(root.childCount())]
+        expanded = set()
+        while children:
+            node = children.pop()
+            if node.isExpanded():
+                expanded.add(node.data(0, Qt.ItemDataRole.UserRole)[1])
+            children.extend(node.child(i) for i in range(node.childCount()))
+        selection = self.files.currentItem()
+        selected = selection.data(0, Qt.ItemDataRole.UserRole) if selection else None
+        root.takeChildren()
+        folders = {"": root}
+        style = self.style()
+        icon = style.standardIcon(QStyle.StandardPixmap.SP_DirIcon)
+        for entry in sorted(entries, key=lambda entry: (not entry.get("directory"), entry["path"])):
+            directory = entry.get("directory", False)
+            parts = PurePosixPath(entry["path"]).parts
+            parent = root
+            for index, part in enumerate(parts):
+                path = "/".join(parts[: index + 1])
+                node = folders.get(path)
+                if node is None:
+                    is_dir = directory or index < len(parts) - 1
+                    node = QTreeWidgetItem(parent, [part])
+                    value = (name, path, is_dir)
+                    node.setData(0, Qt.ItemDataRole.UserRole, value)
+                    node.setToolTip(0, path)
+                    if is_dir:
+                        folders[path] = node
+                        node.setIcon(0, icon)
+                        node.setExpanded(path in expanded)
+                    if value == selected:
+                        self.files.setCurrentItem(node)
+                parent = node
+        root.setExpanded(True)
+        self.case_paths = {entry["path"] for entry in entries} | folders.keys()
+        times = sorted((path for path in folders if TIME_FOLDER.fullmatch(path)), key=float)
+        selected_time = self.result_time.currentData()
+        self.result_time.clear()
+        self.result_time.addItem("Latest result time", None)
+        for name in times:
+            self.result_time.addItem(f"Result time {name}", name)
+        self.result_time.setCurrentIndex(max(0, self.result_time.findData(selected_time)))
+
+    def advance_operation(self, job):
+        operation = job["operation"]
+        if self.operation.currentText() != operation:
+            return
+        stages = list(JOB_ORDER)
+        stages.remove("restart")
+        if job.get("cpus", 1) == 1:
+            stages.remove("decompose")
+            stages.remove("reconstruct")
+        if "system/snappyHexMeshDict" not in self.case_paths:
+            stages.remove("snappyHexMesh")
+        if operation == "restart":
+            operation = "solve"
+        if operation in stages[:-1]:
+            self.operation.setCurrentText(stages[stages.index(operation) + 1])
 
     def on_result(self, action, envelope):
         request, data = envelope["request"], envelope["data"]
@@ -762,21 +939,24 @@ class Window(QMainWindow):
             for name in data:
                 if name not in existing:
                     node = QTreeWidgetItem([name])
-                    node.setData(0, Qt.ItemDataRole.UserRole, (name, None))
+                    node.setData(0, Qt.ItemDataRole.UserRole, (name, None, True))
                     self.files.addTopLevelItem(node)
+        elif action == "tutorials":
+            if not data:
+                self.report_error(
+                    "No tutorial cases were found in the server's OpenFOAM installation"
+                )
+                return
+            tutorial, accepted = QInputDialog.getItem(
+                self, "New tutorial case", "OpenFOAM tutorial", data, editable=False
+            )
+            if accepted and self.may_discard():
+                self.create_case("tutorial", tutorial)
         elif action == "create_case":
             self.select_case(request["name"])
             self.refresh()
         elif action == "files":
-            for index in range(self.files.topLevelItemCount()):
-                node = self.files.topLevelItem(index)
-                if node.text(0) == self.case:
-                    node.takeChildren()
-                    for file in data:
-                        child = QTreeWidgetItem([file["path"]])
-                        child.setData(0, Qt.ItemDataRole.UserRole, (self.case, file["path"]))
-                        node.addChild(child)
-                    node.setExpanded(True)
+            self.update_case_tree(self.case, data)
         elif action == "read_file":
             if request["path"] == self.loading_path and not self.editor.document().isModified():
                 self.show_file(data, request["path"])
@@ -791,7 +971,8 @@ class Window(QMainWindow):
             elif request["path"] == self.current_file:
                 self.show_file(data, request["path"])
         elif action == "start_job":
-            self.watch_job(data["id"])
+            self.workflow_job = data["id"]
+            self.watch_job(data["id"], data["operation"])
             self.jobs.clear()
             item = QTreeWidgetItem([data["operation"], data["status"]])
             item.setData(0, Qt.ItemDataRole.UserRole, data["id"])
@@ -804,22 +985,44 @@ class Window(QMainWindow):
                 item.setData(0, Qt.ItemDataRole.UserRole, record["id"])
                 self.jobs.addTopLevelItem(item)
             if data and not self.current_job:
-                self.watch_job(data[0]["id"])
+                self.watch_job(data[0]["id"], data[0]["operation"])
+            if not self.residual_job:
+                last_solve = next(
+                    (record for record in data if record["operation"] in SOLVER_JOBS), None
+                )
+                if last_solve:
+                    self.show_residual_job(last_solve["id"])
         elif action == "watch":
-            self.polling = False
-            if request["job"] != self.current_job:
+            identifier = request["job"]
+            self.pending_jobs.discard(identifier)
+            job = data["job"]
+            if job.get("case") != self.case:
                 return
-            self.job_offset = data["offset"]
+            history = self.job_logs.setdefault(identifier, JobLog())
+            if request["offset"] != history.offset:
+                return
+            history.offset = data["offset"]
+            history.done = data.get("done", False)
             if data["text"]:
-                self.log(data["text"])
-                self.plot_samples(self.plot, self.curves, self.monitor.feed(data["text"]))
+                history.text.append(data["text"])
+                if identifier == self.current_job:
+                    self.log(data["text"])
+                if job["operation"] in SOLVER_JOBS:
+                    series = history.residuals.feed(data["text"])
+                    if identifier == self.residual_job:
+                        self.plot_samples(self.plot, self.curves, series, symbols=True)
             for index in range(self.jobs.topLevelItemCount()):
                 item = self.jobs.topLevelItem(index)
-                if item.data(0, Qt.ItemDataRole.UserRole) == self.current_job:
-                    item.setText(1, data["job"]["status"])
+                if item.data(0, Qt.ItemDataRole.UserRole) == identifier:
+                    item.setText(1, job["status"])
+            if identifier == self.workflow_job and job["status"] not in {"queued", "running"}:
+                self.workflow_job = None
+                if job["status"] == "completed":
+                    self.advance_operation(job)
+                self.request("files", case=self.case)
         elif action == "tail_file":
             self.data_polling = False
-            if request["path"] != self.data_file:
+            if request["path"] != self.data_file or request["offset"] != self.data_offset:
                 return
             self.data_offset = data["offset"]
             if data["reset"]:
@@ -834,7 +1037,9 @@ class Window(QMainWindow):
             self.refresh()
         elif action == "download":
             path = Path(data)
-            if path.suffix == ".zip":
+            if not request.get("view"):
+                self.log(f"\nDownloaded {path}\n")
+            elif path.suffix == ".zip":
                 try:
                     with zipfile.ZipFile(path) as archive:
                         for name in archive.namelist():
@@ -858,19 +1063,8 @@ class Window(QMainWindow):
                         )
                 except Exception as error:
                     self.report_error(str(error))
-            elif path.suffix.lower() in {
-                ".vtk",
-                ".vtu",
-                ".vtp",
-                ".vtm",
-                ".stl",
-                ".obj",
-                ".ply",
-                ".foam",
-            }:
+            elif path.suffix.lower() in VISUAL_TYPES:
                 self.render(str(path))
-            else:
-                self.log(f"\nDownloaded {path}\n")
         elif action == "install_log":
             self.log(f"\nInstallation log saved to {data}\n")
         elif action == "graceful_stop":
