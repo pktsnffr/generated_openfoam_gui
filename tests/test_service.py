@@ -1,0 +1,220 @@
+import os
+import time
+import uuid
+
+import pytest
+
+from foamdesk.client.monitor import Monitor
+from foamdesk.server import installer
+from foamdesk.server.runtime import atomic_json
+from foamdesk.server.service import Service
+
+
+@pytest.fixture
+def service(tmp_path):
+    instance = Service(tmp_path / "agent")
+    case = instance.case_path("example")
+    (case / "system").mkdir(parents=True)
+    (case / "system/controlDict").write_text("endTime 10;\n")
+    return instance
+
+
+def test_external_edits_are_preserved(service):
+    original = service.read_file("example", "system/controlDict")
+    file = service.file_path("example", "system/controlDict")
+    file.write_text("endTime 30;\n")
+    with pytest.raises(ValueError, match="changed"):
+        service.save_file(
+            "example", "system/controlDict", "endTime 20;", original["revision"], False
+        )
+    assert file.read_text() == "endTime 30;\n"
+
+
+def test_save_preserves_backup_and_round_trips_unknown_parameters(service):
+    original = service.read_file("example", "system/controlDict")
+    text = '// custom solver option\ncustom { nested (1 2 3); }\n#include "moreOptions"\n'
+    saved = service.save_file("example", "system/controlDict", text, original["revision"], False)
+    assert service.read_file("example", "system/controlDict") == saved
+    assert saved["text"] == text
+    assert (
+        service.file_path("example", "system/controlDict.foamdesk-backup").read_text()
+        == original["text"]
+    )
+
+
+def test_case_paths_and_symlinks_cannot_escape(service, tmp_path):
+    outside = tmp_path / "private"
+    outside.write_text("private")
+    service.file_path("example", "escape").symlink_to(outside)
+    for path in ("../../private", str(outside), "escape"):
+        with pytest.raises(ValueError, match="escapes"):
+            service.read_file("example", path)
+    with pytest.raises(ValueError):
+        service.case_path("../outside")
+
+
+def test_duplicate_job_request_returns_existing_job(service):
+    identifier = str(uuid.uuid4())
+    expected = {"id": identifier, "status": "completed"}
+    atomic_json(service.job_record(identifier), expected)
+    assert service.start_job("example", "solve", identifier) == expected
+
+
+def test_monitor_handles_fragmented_output_and_bounds_history():
+    monitor = Monitor()
+    monitor.feed("Time = 0.5\nSolving for Ux, Initial res")
+    monitor.feed("idual = 0.25, Final residual = 0.01\n")
+    assert list(monitor.series["Ux"]) == [(0.5, 0.25)]
+    for index in range(10010):
+        monitor.feed(f"Time = {index}\nSolving for p, Initial residual = 1e-4, rest\n")
+    assert len(monitor.series["p"]) == 10000
+
+
+def test_install_failure_is_logged(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(
+        installer,
+        "installation_plan",
+        lambda: {"supported": True, "method": "apt", "codename": "noble"},
+    )
+
+    def fail(arguments, log):
+        log.write(b"package-manager diagnostic\n")
+        raise RuntimeError("simulated package failure")
+
+    monkeypatch.setattr(installer, "tee_process", fail)
+    with pytest.raises(RuntimeError, match="simulated"):
+        installer.install(tmp_path)
+    log = (tmp_path / "OpenFoamInstallLog.txt").read_text()
+    assert "package-manager diagnostic" in log
+    assert "INSTALLATION FAILED" in log
+
+
+def test_installer_retains_signature_checks():
+    script = installer.privileged_script({"method": "apt", "codename": "noble"})
+    assert "signed-by=" in script
+    assert "--allow-unauthenticated" not in script
+    assert "openfoam14" in script
+
+
+@pytest.fixture
+def real_service(tmp_path):
+    bashrc = os.environ.get("FOAMDESK_TEST_BASHRC")
+    if not bashrc:
+        pytest.skip("Set FOAMDESK_TEST_BASHRC to run the real OpenFOAM integration")
+    instance = Service(tmp_path / "real-agent")
+    instance.configure(bashrc)
+    instance.create_case("pitzDaily")
+    return instance
+
+
+def wait_job(service, record):
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        result = service.watch(record["id"])
+        if result["job"]["status"] not in {"queued", "running"}:
+            assert result["job"]["status"] == "completed", result["text"]
+            return result
+        time.sleep(0.2)
+    service.cancel(record["id"])
+    pytest.fail("OpenFOAM job exceeded the integration deadline")
+
+
+def test_real_dictionary_edit_mesh_solve_export_and_reconnect(real_service):
+    service = real_service
+    path = "system/controlDict"
+    original = service.read_file("pitzDaily", path)
+    saved = service.entry("pitzDaily", path, "endTime", "3", original["revision"])
+    saved = service.entry("pitzDaily", path, "writeInterval", "1", saved["revision"])
+    assert service.entry("pitzDaily", path, "endTime")["value"] == "3"
+    with pytest.raises(ValueError):
+        service.save_file("pitzDaily", path, "broken {", saved["revision"])
+    assert service.read_file("pitzDaily", path) == saved
+    for operation in ["blockMesh", "checkMesh", "solve", "export"]:
+        options = {"fields": ["p", "U"], "surface_only": True} if operation == "export" else {}
+        job = service.start_job("pitzDaily", operation, str(uuid.uuid4()), **options)
+        # Reconstruct the service while the detached job is running.
+        recovered = Service(service.state)
+        result = wait_job(recovered, job)
+        assert result["job"]["exit_code"] == 0
+        if operation == "solve":
+            monitor = Monitor()
+            assert monitor.feed(result["text"])
+    archive = service.file_path("pitzDaily", "foamdesk-export.zip")
+    assert archive.stat().st_size > 1000
+    import zipfile
+
+    with zipfile.ZipFile(archive) as bundle:
+        assert any(name.endswith((".vtk", ".vtu")) for name in bundle.namelist())
+    revision = service.read_file("pitzDaily", path)["revision"]
+    service.entry("pitzDaily", path, "endTime", "5", revision)
+    restart = service.start_job("pitzDaily", "restart", str(uuid.uuid4()))
+    restarted = wait_job(service, restart)
+    assert "Time = 4" in restarted["text"]
+    assert service.entry("pitzDaily", path, "startFrom")["value"] == "latestTime"
+
+
+def test_log_offset_replay_reads_only_new_bytes(service):
+    job = str(uuid.uuid4())
+    log = service.jobs / f"{job}.log"
+    atomic_json(service.job_record(job), {"id": job, "log": str(log), "status": "completed"})
+    log.write_text("first\n")
+    first = service.watch(job)
+    with log.open("a") as stream:
+        stream.write("second\n")
+    next_chunk = service.watch(job, first["offset"])
+    assert next_chunk["text"] == "second\n"
+    assert service.watch(job, first["offset"]) == next_chunk
+
+
+def test_create_new_dictionary_does_not_overwrite_existing_file(service):
+    created = service.save_file("example", "constant/customModel", "coefficient 5;\n", None, False)
+    assert service.read_file("example", "constant/customModel") == created
+    with pytest.raises(ValueError, match="changed"):
+        service.save_file("example", "constant/customModel", "coefficient 8;\n", None, False)
+
+
+def test_export_download_waits_for_the_current_export(service):
+    archive = service.file_path("example", "foamdesk-export.zip")
+    archive.write_bytes(b"old export")
+    identifier = str(uuid.uuid4())
+    atomic_json(
+        service.job_record(identifier),
+        {
+            "id": identifier,
+            "case": "example",
+            "operation": "export",
+            "status": "queued",
+            "created": time.time(),
+        },
+    )
+    with pytest.raises(ValueError, match="not completed"):
+        service.transfer_path("example", "foamdesk-export.zip")
+
+
+def test_real_cancellation_and_sampled_data_replay(real_service):
+    service = real_service
+    job = service.start_job(
+        "pitzDaily",
+        "custom",
+        str(uuid.uuid4()),
+        arguments=["python3", "-c", "import time; time.sleep(30)"],
+    )
+    service.cancel(job["id"])
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        record = service.watch(job["id"])["job"]
+        if record["status"] == "cancelled":
+            break
+        time.sleep(0.2)
+    assert record["status"] == "cancelled"
+    path = service.file_path("pitzDaily", "postProcessing/probes/0/U")
+    path.parent.mkdir(parents=True)
+    path.write_text("# Time velocity\n0 (1 2 3)\n")
+    from foamdesk.client.monitor import TableMonitor
+
+    monitor = TableMonitor()
+    result = service.tail_file("pitzDaily", "postProcessing/probes/0/U")
+    series = monitor.feed(result["text"])
+    assert list(series["Column 3"]) == [(0.0, 3.0)]
+    path.write_text("# restarted\n")
+    assert service.tail_file("pitzDaily", "postProcessing/probes/0/U", result["offset"])["reset"]
