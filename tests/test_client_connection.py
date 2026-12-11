@@ -1,10 +1,33 @@
+import warnings
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 from PySide6.QtCore import QSettings, QStandardPaths
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+from foamdesk.client import transport
 from foamdesk.client.app import ConnectionDialog, Window
+
+
+def test_windows_worker_filters_only_the_tornado_bridge_notice(tmp_path, monkeypatch):
+    monkeypatch.setattr(transport, "sys", SimpleNamespace(platform="win32"))
+    remote = transport.Remote({}, tmp_path)
+
+    async def session():
+        warnings.warn(
+            "Proactor event loop does not implement add_reader family of methods required for zmq."
+            " Registering an additional selector thread for add_reader support via tornado.",
+            RuntimeWarning,
+            stacklevel=1,
+        )
+        warnings.warn("A different transport warning", RuntimeWarning, stacklevel=1)
+
+    monkeypatch.setattr(remote, "session", session)
+    with warnings.catch_warnings(record=True) as captured:
+        warnings.simplefilter("always")
+        remote.run()
+
+    assert [str(item.message) for item in captured] == ["A different transport warning"]
 
 
 def test_install_connects_first_and_successful_connection_restores_profile(tmp_path, monkeypatch):

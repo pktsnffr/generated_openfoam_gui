@@ -81,8 +81,12 @@ python -m foamdesk.server.installer --state ~/.local/share/foamdesk
 
 The remote account needs package-installation privileges for prerequisites and
 network access to the OS repositories, `dl.openfoam.org`, GitHub and PyPI as
-appropriate. Installation retains TLS verification and apt signature checks.
-The Foundation repository key fingerprint is checked before registering it.
+appropriate. The installer downloads the Foundation signing key over HTTPS and
+checks its fingerprint before registering it for this repository. The Ubuntu
+package source uses the Foundation's documented HTTP URL because the package
+archive redirects to HTTP. APT verifies signed repository metadata and package
+checksums. Retrying from an updated client replaces FoamDesk's previous source
+entry automatically.
 
 ## Prepare, run and inspect a case
 
