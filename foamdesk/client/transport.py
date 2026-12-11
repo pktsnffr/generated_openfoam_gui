@@ -4,7 +4,9 @@ import asyncio
 import hashlib
 import json
 import shlex
+import sys
 import uuid
+import warnings
 from pathlib import Path
 
 import asyncssh
@@ -39,6 +41,17 @@ class Remote(QThread):
         self.context = None
 
     def run(self):
+        if sys.platform == "win32":
+            # PyZMQ announces the expected Tornado bridge for the default Windows loop.
+            warnings.filterwarnings(
+                "ignore",
+                message=(
+                    r"^Proactor event loop does not implement add_reader family of methods required "
+                    r"for zmq\. Registering an additional selector thread for add_reader support "
+                    r"via tornado\."
+                ),
+                category=RuntimeWarning,
+            )
         try:
             asyncio.run(self.session())
         except asyncio.CancelledError:

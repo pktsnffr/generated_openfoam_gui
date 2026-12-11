@@ -65,7 +65,9 @@ curl --fail --location --proto '=https' https://dl.openfoam.org/gpg.key -o /etc/
 gpg --show-keys --with-colons /etc/apt/keyrings/foamdesk-openfoam.asc | grep -q 'fpr:::::::::678184F120A87A475F6569726C0DAC728B29D817:'
 chmod 0644 /etc/apt/keyrings/foamdesk-openfoam.asc
 arch=$(dpkg --print-architecture)
-printf 'deb [arch=%s signed-by=/etc/apt/keyrings/foamdesk-openfoam.asc] https://dl.openfoam.org/ubuntu %s main\\n' "$arch" {codename} > /etc/apt/sources.list.d/foamdesk-openfoam.list
+# The Foundation's package archive redirects to HTTP. APT authenticates the
+# repository and package checksums through the pinned signing key above.
+printf 'deb [arch=%s signed-by=/etc/apt/keyrings/foamdesk-openfoam.asc] http://dl.openfoam.org/ubuntu %s main\\n' "$arch" {codename} > /etc/apt/sources.list.d/foamdesk-openfoam.list
 apt-get update
 apt-get install -y --no-install-recommends openfoam14
 """

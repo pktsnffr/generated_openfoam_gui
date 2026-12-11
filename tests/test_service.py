@@ -90,7 +90,9 @@ def test_install_failure_is_logged(tmp_path, monkeypatch, capsys):
 
 
 def test_installer_retains_signature_checks():
-    script = installer.privileged_script({"method": "apt", "codename": "noble"})
+    script = installer.privileged_script({"method": "apt", "codename": "resolute"})
+    assert "http://dl.openfoam.org/ubuntu %s main" in script
+    assert "--proto '=https' https://dl.openfoam.org/gpg.key" in script
     assert "signed-by=" in script
     assert "--allow-unauthenticated" not in script
     assert "openfoam14" in script
