@@ -62,9 +62,14 @@ def test_duplicate_job_request_returns_existing_job(service):
 
 def test_monitor_handles_fragmented_output_and_bounds_history():
     monitor = Monitor()
-    monitor.feed("Time = 0.5\nSolving for Ux, Initial res")
+    monitor.feed("Time = 0.5s\nSolving for Ux, Initial res")
     monitor.feed("idual = 0.25, Final residual = 0.01\n")
-    assert list(monitor.series["Ux"]) == [(0.5, 0.25)]
+    monitor.feed(
+        "Solving for Ux, Initial residual = 0.1\nTime = 1.25s\n"
+        "PIMPLE: Iteration 1\nSolving for Ux, Initial residual = 0.05\n"
+        "PIMPLE: Iteration 2\nSolving for Ux, Initial residual = 0.02\n"
+    )
+    assert list(monitor.series["Ux"]) == [(1, 0.25), (2, 0.05), (3, 0.02)]
     for index in range(10010):
         monitor.feed(f"Time = {index}\nSolving for p, Initial residual = 1e-4, rest\n")
     assert len(monitor.series["p"]) == 10000
@@ -140,7 +145,7 @@ def test_real_dictionary_edit_mesh_solve_export_and_reconnect(real_service):
         assert result["job"]["exit_code"] == 0
         if operation == "solve":
             monitor = Monitor()
-            assert monitor.feed(result["text"])
+            assert [iteration for iteration, _ in monitor.feed(result["text"])["p"]] == [1, 2, 3]
     archive = service.file_path("pitzDaily", "foamdesk-export.zip")
     assert archive.stat().st_size > 1000
     import zipfile
@@ -153,6 +158,54 @@ def test_real_dictionary_edit_mesh_solve_export_and_reconnect(real_service):
     restarted = wait_job(service, restart)
     assert "Time = 4" in restarted["text"]
     assert service.entry("pitzDaily", path, "startFrom")["value"] == "latestTime"
+
+
+def test_real_parallel_solve_generates_decomposition_and_reconstructs(real_service):
+    service = real_service
+    case = "pitzDaily"
+    path = "system/controlDict"
+    saved = service.read_file(case, path)
+    saved = service.entry(case, path, "endTime", "2", saved["revision"])
+    service.entry(case, path, "writeInterval", "1", saved["revision"])
+    wait_job(service, service.start_job(case, "blockMesh", str(uuid.uuid4())))
+    dictionary = service.file_path(case, "system/decomposeParDict")
+    assert not dictionary.exists()
+    result = wait_job(service, service.start_job(case, "solve", str(uuid.uuid4()), processes=2))
+    assert "numberOfSubdomains" in dictionary.read_text()
+    assert "nProcs : 2" in result["text"]
+    assert "Time = 2s" in result["text"]
+    with pytest.raises(ValueError, match="partitions do not match"):
+        service.start_job(case, "solve", str(uuid.uuid4()), processes=3)
+    check = service.start_job(case, "checkMesh", str(uuid.uuid4()), processes=2)
+    assert check["before"] == []
+    wait_job(service, check)
+    wait_job(service, service.start_job(case, "reconstruct", str(uuid.uuid4()), processes=2))
+    assert service.file_path(case, "2/U").is_file()
+    wait_job(
+        service,
+        service.start_job(
+            case, "postprocess", str(uuid.uuid4()), result_time="2", function="vorticity"
+        ),
+    )
+    assert service.file_path(case, "2/vorticity").is_file()
+
+
+def test_real_tutorial_catalog_and_case_geometry(real_service):
+    service = real_service
+    tutorial = "incompressibleFluid/oscillatingInlet"
+    assert tutorial in service.list_tutorials()
+    service.create_case("other", tutorial=tutorial)
+    assert service.file_path("other", "system/decomposeParDict").is_file()
+    geometry = service.transfer_path("other", "constant/geometry/body.stl", upload=True)
+    from pathlib import Path
+
+    Path(geometry["path"]).write_text("solid body\nendsolid body\n")
+    empty = service.file_path("other", "postProcessing/probes/1")
+    empty.mkdir(parents=True)
+    paths = {item["path"]: item for item in service.files("other")}
+    assert paths["constant/geometry"]["directory"]
+    assert paths["constant/geometry/body.stl"]["size"] > 0
+    assert paths["postProcessing/probes/1"]["directory"]
 
 
 def test_log_offset_replay_reads_only_new_bytes(service):

@@ -137,6 +137,8 @@ async def ssh_scenario(tmp_path):
         if os.environ.get("FOAMDESK_TEST_BASHRC"):
             import uuid
 
+            import pyvista as pv
+
             await remote.rpc("create_case", name="through-ssh")
             job = await remote.rpc(
                 "start_job", case="through-ssh", operation="blockMesh", request_id=str(uuid.uuid4())
@@ -148,6 +150,35 @@ async def ssh_scenario(tmp_path):
                 await asyncio.sleep(0.2)
             assert result["job"]["status"] == "completed", result["text"]
             assert "Mesh Information" in result["text"] or "End" in result["text"]
+            mesh = tmp_path / "part.vtp"
+            pv.Sphere(theta_resolution=5, phi_resolution=5).save(mesh, binary=False)
+            for path, text in {
+                "postProcessing/probes/0/U": "0 (1 2 3)\n",
+                "postProcessing/surface/0/result.vtm": (
+                    '<VTKFile type="vtkMultiBlockDataSet" version="1.0">'
+                    '<vtkMultiBlockDataSet><DataSet index="0" file="../pieces/part.vtp"/>'
+                    "</vtkMultiBlockDataSet></VTKFile>"
+                ),
+                "postProcessing/surface/pieces/part.vtp": mesh.read_text(),
+            }.items():
+                await remote.rpc(
+                    "save_file",
+                    case="through-ssh",
+                    path=path,
+                    text=text,
+                    expected_revision=None,
+                    validate=False,
+                )
+            data = await remote.rpc(
+                "tail_file", case="through-ssh", path="postProcessing/probes/0/U"
+            )
+            assert data["text"] == "0 (1 2 3)\n"
+            relative = "postProcessing/surface/0/result.vtm"
+            view = await remote.download_result(
+                "through-ssh", relative, tmp_path / "cache" / relative
+            )
+            assert view.endswith("result.vtm")
+            assert pv.read(view)[0].n_points > 0
     finally:
         if remote.socket:
             try:

@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -19,28 +20,37 @@ def main():
     try:
         with Path(record["log"]).open("ab", buffering=0) as log:
             started_ns = time.time_ns()
-            process = subprocess.Popen(
-                foam_command(record["bashrc"], record["arguments"]),
-                cwd=record["cwd"],
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-            record.update(status="running", worker_pid=os.getpid(), pid=process.pid)
-            atomic_json(record_path, record)
             cancelled = False
-            while process.poll() is None:
-                if record_path.with_suffix(".cancel").exists():
+            code = 0
+            cancel_file = record_path.with_suffix(".cancel")
+            for arguments in [*record.get("before", []), record["arguments"]]:
+                if cancel_file.exists():
                     cancelled = True
-                    os.killpg(process.pid, signal.SIGTERM)
-                    try:
-                        process.wait(timeout=8)
-                    except subprocess.TimeoutExpired:
-                        os.killpg(process.pid, signal.SIGKILL)
                     break
-                time.sleep(0.2)
-            code = process.wait()
-            if code == 0 and record["operation"] == "export":
+                log.write(f"\n$ {shlex.join(arguments)}\n".encode())
+                process = subprocess.Popen(
+                    foam_command(record["bashrc"], arguments),
+                    cwd=record["cwd"],
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+                record.update(status="running", worker_pid=os.getpid(), pid=process.pid)
+                atomic_json(record_path, record)
+                while process.poll() is None:
+                    if cancel_file.exists():
+                        cancelled = True
+                        os.killpg(process.pid, signal.SIGTERM)
+                        try:
+                            process.wait(timeout=8)
+                        except subprocess.TimeoutExpired:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        break
+                    time.sleep(0.2)
+                code = process.wait()
+                if code or cancelled:
+                    break
+            if code == 0 and not cancelled and record["operation"] == "export":
                 root = Path(record["cwd"])
                 temporary_export = root / f".foamdesk-export-{record['id']}.zip"
                 with zipfile.ZipFile(temporary_export, "w", zipfile.ZIP_DEFLATED) as archive:

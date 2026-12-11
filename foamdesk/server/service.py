@@ -23,6 +23,9 @@ from .runtime import (
 )
 
 MAX_EDIT_BYTES = 2 * 1024 * 1024
+TUTORIAL = "incompressibleFluid/pitzDailySteady"
+GEOMETRY_FOLDERS = ("constant/geometry", "constant/triSurface")
+ACTIVE_JOBS = {"queued", "running"}
 OPERATIONS = {
     "blockMesh": ["blockMesh"],
     "snappyHexMesh": ["snappyHexMesh", "-overwrite"],
@@ -92,6 +95,7 @@ class Service:
             "hello": self.hello,
             "configure": self.configure,
             "cases": self.list_cases,
+            "tutorials": self.list_tutorials,
             "create_case": self.create_case,
             "files": self.files,
             "read_file": self.read_file,
@@ -138,15 +142,31 @@ class Service:
     def list_cases(self):
         return sorted(p.name for p in self.cases.iterdir() if p.is_dir() and not p.is_symlink())
 
-    def create_case(self, name, source="tutorial"):
+    def tutorial_root(self):
+        info = environment(self.bashrc)
+        if not info.get("tutorials"):
+            raise ValueError(
+                "Install OpenFOAM or configure its tutorial directory through etc/bashrc"
+            )
+        return Path(info["tutorials"]).resolve()
+
+    def list_tutorials(self):
+        root = self.tutorial_root()
+        return sorted(
+            path.parent.parent.relative_to(root).as_posix()
+            for path in root.rglob("system/controlDict")
+            if path.is_file()
+        )
+
+    def create_case(self, name, source="tutorial", tutorial=None):
         destination = self.case_path(name)
         if destination.exists():
             raise ValueError("A case with that name already exists")
         if source == "tutorial":
-            info = environment(self.bashrc)
-            if not info["found"]:
-                raise ValueError("Install OpenFOAM before copying its tutorial")
-            origin = Path(info["tutorials"]) / "incompressibleFluid/pitzDailySteady"
+            root = self.tutorial_root()
+            origin = (root / (tutorial or TUTORIAL)).resolve()
+            if not origin.is_relative_to(root):
+                raise ValueError("Tutorial path escapes the installed tutorial directory")
         else:
             origin = Path(source).expanduser().resolve()
         if not (origin / "system/controlDict").is_file():
@@ -162,23 +182,60 @@ class Service:
 
     def files(self, case):
         root = self.case_path(case)
+        if not root.is_dir():
+            raise ValueError("Case directory does not exist")
         result = []
         for folder, directories, filenames in os.walk(root, followlinks=False):
-            directories[:] = sorted(d for d in directories if not d.startswith("."))
+            parent = Path(folder)
+            directories[:] = sorted(
+                d for d in directories if not d.startswith(".") and not (parent / d).is_symlink()
+            )
+            result.extend(
+                {"path": (parent / d).relative_to(root).as_posix(), "directory": True}
+                for d in directories
+            )
             for filename in sorted(filenames):
-                path = Path(folder) / filename
+                path = parent / filename
                 if (
-                    path.is_symlink()
+                    not path.is_file()
+                    or not path.resolve().is_relative_to(root)
                     or filename.startswith(".foamdesk-")
                     or filename.endswith(".foamdesk-backup")
                 ):
                     continue
-                result.append({"path": str(path.relative_to(root)), "size": path.stat().st_size})
-                if len(result) > 20000:
-                    raise ValueError(
-                        "Case contains over 20,000 files. Use a smaller imported case."
-                    )
+                try:
+                    size = path.stat().st_size
+                except FileNotFoundError:
+                    continue  # The solver can discard old time files while listing the case.
+                result.append({"path": path.relative_to(root).as_posix(), "size": size})
+            if len(result) > 20000:
+                raise ValueError("Case contains over 20,000 entries. Use a smaller imported case.")
         return result
+
+    def prepare_decomposition(self, case, processes):
+        relative = "system/decomposeParDict"
+        path = self.file_path(case, relative)
+        if path.exists():
+            current = self.read_file(case, relative)
+            try:
+                count = self.entry(case, relative, "numberOfSubdomains")["value"]
+            except ValueError:
+                count = None  # Some dictionaries supply the count through an include.
+            if count != str(processes):
+                self.entry(
+                    case, relative, "numberOfSubdomains", str(processes), current["revision"]
+                )
+        else:
+            self.save_file(
+                case,
+                relative,
+                (
+                    "FoamFile\n{\n    format ascii;\n    class dictionary;\n"
+                    "    object decomposeParDict;\n}\n\n"
+                    f"numberOfSubdomains {processes};\nmethod scotch;\n"
+                ),
+                None,
+            )
 
     def read_file(self, case, path):
         file = self.file_path(case, path)
@@ -268,17 +325,19 @@ class Service:
         case,
         operation,
         request_id,
-        processes=1,
+        processes=None,
         arguments=None,
         fields=None,
         surface_only=False,
+        result_time=None,
+        function=None,
     ):
         job_file = self.job_record(request_id)
         if job_file.exists():
             return json.loads(job_file.read_text())
         if operation not in OPERATIONS and operation != "custom":
             raise ValueError("Unsupported job operation")
-        if any(r["status"] in {"queued", "running"} for r in self.list_jobs(case)):
+        if any(r["status"] in ACTIVE_JOBS for r in self.list_jobs(case)):
             raise ValueError("A job is already active for this case")
         if operation == "custom":
             if not arguments or not all(
@@ -287,39 +346,58 @@ class Service:
                 raise ValueError("Provide an executable and its arguments")
         else:
             arguments = list(OPERATIONS[operation])
-        if operation == "export":
+        if operation in {"export", "postprocess"}:
             if fields:
                 if not all(
                     isinstance(field, str) and re.fullmatch(r"[\w.]+", field) for field in fields
                 ):
-                    raise ValueError("Export fields must be field names separated by spaces")
+                    raise ValueError("Result fields must be field names separated by spaces")
                 arguments += ["-fields", "(" + " ".join(fields) + ")"]
-            if surface_only:
+            if surface_only and operation == "export":
                 arguments.append("-noInternal")
-        processes = int(processes)
-        if not 1 <= processes <= 256:
-            raise ValueError("MPI process count must be between 1 and 256")
-        if processes > 1 and operation in {"solve", "restart", "snappyHexMesh"}:
-            count = run_foam(
-                self.bashrc,
-                [
-                    "foamDictionary",
-                    "system/decomposeParDict",
-                    "-entry",
-                    "numberOfSubdomains",
-                    "-value",
-                ],
-                cwd=self.case_path(case),
-            )
-            if int(count.strip()) != processes:
-                raise ValueError("MPI rank count must match numberOfSubdomains in decomposeParDict")
-            arguments = ["mpirun", "-np", str(processes), *arguments, "-parallel"]
+        count = 1 if processes is None else int(processes)
+        if not 1 <= count <= 256:
+            raise ValueError("CPU count must be between 1 and 256")
         # Validate the environment before persisting a job which cannot start.
         if not environment(self.bashrc)["found"]:
             raise ValueError("A working OpenFOAM installation is required")
         root = self.case_path(case)
         if not (root / "system/controlDict").exists():
             raise ValueError("The case has no controlDict")
+        if operation in {"postprocess", "export"} and result_time is not None:
+            if (
+                not re.fullmatch(r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", result_time)
+                or not self.file_path(case, result_time).is_dir()
+            ):
+                raise ValueError("Select an existing simulation time folder")
+            arguments[1:2] = ["-time", result_time]
+        if operation == "postprocess" and function:
+            arguments += ["-func", function]
+        before = []
+        if operation == "decompose" and processes is not None:
+            if count < 2:
+                raise ValueError("Select at least two CPUs to decompose a case")
+            self.prepare_decomposition(case, count)
+        elif count > 1 and operation in {"solve", "restart", "snappyHexMesh", "checkMesh"}:
+            partitions = {
+                p.name
+                for p in root.glob("processor*")
+                if p.is_dir() and re.fullmatch(r"processors?\d+(?:_\d+-\d+)?", p.name)
+            }
+            if (
+                partitions
+                and partitions != {f"processor{i}" for i in range(count)}
+                and not all(
+                    re.fullmatch(rf"processors{count}(?:_\d+-\d+)?", name) for name in partitions
+                )
+            ):
+                raise ValueError(
+                    "Existing partitions do not match the CPU count. Reconstruct any results you need, then run decompose with the new count."
+                )
+            self.prepare_decomposition(case, count)
+            if not partitions:
+                before.append(["decomposePar"])
+            arguments = ["mpirun", "-np", str(count), *arguments, "-parallel"]
         if operation == "restart":
             for key, value in [("startFrom", "latestTime"), ("stopAt", "endTime")]:
                 current = self.read_file(case, "system/controlDict")
@@ -331,6 +409,8 @@ class Service:
             "status": "queued",
             "created": time.time(),
             "arguments": arguments,
+            "before": before,
+            "cpus": count,
             "bashrc": self.bashrc,
             "cwd": str(root),
             "log": str(self.jobs / f"{request_id}.log"),
@@ -356,12 +436,19 @@ class Service:
         record = json.loads(self.job_record(job).read_text())
         path = Path(record["log"])
         data = b""
+        size = 0
         if path.exists():
             with path.open("rb") as stream:
-                offset = min(max(0, int(offset)), path.stat().st_size)
+                size = os.fstat(stream.fileno()).st_size
+                offset = min(max(0, int(offset)), size)
                 stream.seek(offset)
                 data = stream.read(65536)
-        return {"job": record, "offset": offset + len(data), "text": data.decode(errors="replace")}
+        return {
+            "job": record,
+            "offset": offset + len(data),
+            "text": data.decode(errors="replace"),
+            "done": record["status"] not in ACTIVE_JOBS and offset + len(data) >= size,
+        }
 
     def cancel(self, job):
         record = self.job_record(job)
@@ -395,10 +482,12 @@ class Service:
                     "The latest export has not completed successfully. Check its job status."
                 )
         if upload:
-            # Geometry uploads are confined to triSurface and never overwrite case dictionaries.
-            surface = self.file_path(case, "constant/triSurface")
-            if not file.is_relative_to(surface):
-                raise ValueError("Geometry uploads belong in constant/triSurface")
+            if not any(
+                file.is_relative_to(self.file_path(case, folder)) for folder in GEOMETRY_FOLDERS
+            ):
+                raise ValueError(
+                    "Geometry uploads belong in constant/geometry or constant/triSurface"
+                )
             file.parent.mkdir(parents=True, exist_ok=True)
         elif not file.is_file():
             raise ValueError("Download file does not exist")
