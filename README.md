@@ -26,9 +26,11 @@ foamdesk
 ```
 
 The two application sections are `foamdesk/client` and `foamdesk/server`.
-Only the server section and an empty package initializer are deployed remotely.
+Only the server section and package initializer are deployed remotely.
 The server requires Python 3.10+, Bash and PyZMQ. Qt, PyVista and VTK remain on
-the desktop.
+the desktop. On Windows the client installs Tornado with its dependencies to
+support ZeroMQ on the default asyncio event loop. After updating, rerun
+`uv sync --frozen` or reinstall the package with pip to pick up that dependency.
 
 ## Connect and install OpenFOAM
 
@@ -38,6 +40,9 @@ Passphrases and SSH passwords can be supplied in the connection dialog. Unknown
 host fingerprints require confirmation. Changed pinned host keys are rejected.
 Application host pins are kept in `hosts.json` in the local application data
 directory. Verify a changed host's identity before editing that file.
+After a successful agent connection, the client remembers the host, port, user
+and key path and fills them into the next connection dialog. Enter any passwords
+and passphrases again when required.
 
 The client uploads a content-versioned agent, prepares its isolated Python
 environment, and installs pinned PyZMQ from the remote package network. Debian
@@ -47,6 +52,8 @@ replace the agent while detached simulation supervisors continue running.
 
 If OpenFOAM is absent or differs from the target release, the desktop offers to
 install Foundation 14. The server installer determines the installation method.
+Selecting **Install OpenFOAM 14** while disconnected opens the connection dialog
+and offers installation after the remote agent has been checked.
 
 | Remote OS | Installation |
 | --- | --- |

@@ -128,12 +128,11 @@ class Service:
         }
 
     def configure(self, bashrc):
-        candidate = find_bashrc(bashrc)
-        if not candidate or not environment(candidate)["found"]:
+        candidate = Path(bashrc).expanduser().resolve()
+        if not candidate.is_file() or not environment(str(candidate))["found"]:
             raise ValueError("This bashrc does not initialize a working foamRun command")
-        self.config = {"bashrc": candidate}
+        self.config = {"bashrc": str(candidate)}
         atomic_json(self.config_path, self.config)
-        self.bashrc = candidate
         return self.hello()
 
     def list_cases(self):

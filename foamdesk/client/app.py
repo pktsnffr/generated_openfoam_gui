@@ -9,7 +9,7 @@ from pathlib import Path
 
 os.environ.setdefault("QT_API", "pyside6")
 
-from PySide6.QtCore import QStandardPaths, Qt, QTimer
+from PySide6.QtCore import QSettings, QStandardPaths, Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QFont
 from PySide6.QtWidgets import (
     QApplication,
@@ -39,12 +39,13 @@ from PySide6.QtWidgets import (
 )
 
 from .monitor import Monitor, TableMonitor
-from .transport import Remote
+from .transport import PROFILE_FIELDS, Remote
 
 
 class ConnectionDialog(QDialog):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, profile=None):
         super().__init__(parent)
+        profile = profile or {}
         self.setWindowTitle("Connect to OpenFOAM server")
         self.setMinimumWidth(460)
         form = QFormLayout(self)
@@ -60,13 +61,15 @@ class ConnectionDialog(QDialog):
             field.setPlaceholderText(placeholder)
             if key in {"password", "passphrase"}:
                 field.setEchoMode(QLineEdit.EchoMode.Password)
+            else:
+                field.setText(profile.get(key, ""))
             self.fields[key] = field
             form.addRow(label, field)
         self.port = QSpinBox()
-        self.port.setRange(1, 65535)
-        self.port.setValue(22)
+        self.port.setRange(0, 65535)
+        self.port.setSpecialValueText("SSH configuration (default 22)")
+        self.port.setValue(profile.get("port", 0))
         form.addRow("SSH port", self.port)
-        self.fields["host"].setText(os.environ.get("FOAMDESK_HOST", ""))
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
@@ -94,7 +97,7 @@ class Window(QMainWindow):
         self.current_file = None
         self.file_revision = None
         self.current_job = None
-        self.job_offsets = {}
+        self.job_offset = 0
         self.monitor = Monitor()
         self.polling = False
         self.plotter = None
@@ -105,10 +108,16 @@ class Window(QMainWindow):
         self.data_curves = {}
         self.data_polling = False
         self.info = None
+        self.server_identity = None
+        self.install_requested = False
+        self.install_in_progress = False
         self.local_state = Path(
             QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
         )
         self.local_state.mkdir(parents=True, exist_ok=True)
+        self.saved_connection = QSettings(
+            str(self.local_state / "connection.ini"), QSettings.Format.IniFormat
+        )
         self.build_interface()
         self.timer = QTimer(self)
         self.timer.setInterval(1500)
@@ -313,12 +322,14 @@ class Window(QMainWindow):
     def report_error(self, message):
         self.polling = False
         self.data_polling = False
+        if message.startswith("install:"):
+            self.install_in_progress = False
         self.editor.setReadOnly(self.current_file is None)
         self.log("\n" + message + "\n")
         self.statusBar().showMessage(message, 15000)
 
     def request(self, action, **params):
-        if not self.remote or not self.remote.isRunning():
+        if not self.info or not self.remote or not self.remote.isRunning():
             self.report_error("Connect to a server first")
             return
         if action == "read_file":
@@ -329,16 +340,26 @@ class Window(QMainWindow):
             self.editor.setReadOnly(True)
         self.remote.submit(action, **params)
 
-    def connect_server(self):
+    def connect_server(self, *, install=False):
         if self.remote and self.remote.isRunning():
             self.report_error("Disconnect the current server before connecting another")
             return
-        dialog = ConnectionDialog(self)
+        profile = {
+            field: self.saved_connection.value(field, "", type=str) for field in PROFILE_FIELDS
+        }
+        profile["host"] = profile["host"] or os.environ.get("FOAMDESK_HOST", "")
+        profile["port"] = self.saved_connection.value("port", 0, type=int)
+        dialog = ConnectionDialog(self, profile)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         settings = dialog.settings()
         if not settings["host"]:
             return
+        identity = tuple(settings[field] for field in ("host", "port", "user"))
+        if self.server_identity and identity != self.server_identity and not self.may_discard():
+            return
+        self.info = None
+        self.install_requested = install
         self.remote = Remote(settings, self.local_state)
         self.remote.connected.connect(self.on_connected)
         self.remote.result.connect(self.on_result)
@@ -360,16 +381,28 @@ class Window(QMainWindow):
             self.remote.answer("yes" if accepted else None)
 
     def on_connected(self, info):
+        settings = self.remote.settings
+        identity = tuple(settings.get(field) for field in ("host", "port", "user"))
+        if self.server_identity != identity:
+            self.files.clear()
+            self.select_case(None)
+        self.server_identity = identity
+        for field in PROFILE_FIELDS:
+            self.saved_connection.setValue(field, settings.get(field, ""))
+        self.saved_connection.sync()
+        requested = self.install_requested
+        self.install_requested = False
+        self.update_server_info(info)
+        self.refresh()
+        foam = info["openfoam"]
+        if requested or not foam.get("found") or foam.get("version") != foam.get("target"):
+            QTimer.singleShot(0, self.offer_install)
+
+    def update_server_info(self, info):
         self.info = info
         foam = info["openfoam"]
         description = f"OpenFOAM {foam.get('version')}" if foam.get("found") else "OpenFOAM missing"
         self.statusBar().showMessage(f"Connected · {description} · {info['workspace']}")
-        self.request("cases")
-        if self.case:
-            self.request("files", case=self.case)
-            self.request("jobs", case=self.case)
-        if not foam.get("found") or foam.get("version") != foam.get("target"):
-            QTimer.singleShot(0, self.install_openfoam)
 
     def disconnect_server(self):
         if self.remote:
@@ -378,11 +411,25 @@ class Window(QMainWindow):
     def on_disconnected(self):
         self.polling = False
         self.data_polling = False
-        self.statusBar().showMessage("Disconnected · remote jobs continue running")
+        if self.info or self.statusBar().currentMessage().startswith("Connecting"):
+            self.statusBar().showMessage("Disconnected · remote jobs continue running")
+        self.info = None
+        self.install_in_progress = False
+        self.install_requested = False
 
     def install_openfoam(self):
-        if not self.info:
-            self.report_error("Connect to inspect the server before installing")
+        if self.info:
+            self.offer_install()
+        elif self.remote and self.remote.isRunning():
+            self.install_requested = True
+            self.statusBar().showMessage(
+                "Connecting · installation will be offered after the agent check"
+            )
+        else:
+            self.connect_server(install=True)
+
+    def offer_install(self):
+        if not self.info or self.install_in_progress:
             return
         plan = self.info["installation"]
         if not plan["supported"]:
@@ -400,6 +447,7 @@ class Window(QMainWindow):
             QMessageBox.question(self, "Install OpenFOAM", message)
             == QMessageBox.StandardButton.Yes
         ):
+            self.install_in_progress = True
             self.request("install")
 
     def configure_openfoam(self):
@@ -445,17 +493,24 @@ class Window(QMainWindow):
             return
         case, path = value
         if case != self.case:
-            self.case = case
-            self.current_job = None
-            self.data_file = None
-            self.current_file = None
-            self.editor.clear()
-            self.editor.setReadOnly(True)
-            self.editor.document().setModified(False)
+            self.select_case(case)
             self.request("files", case=case)
             self.request("jobs", case=case)
         if path:
             self.request("read_file", case=case, path=path)
+
+    def select_case(self, case):
+        self.case = case
+        self.current_file = self.loading_path = self.file_revision = self.data_file = None
+        self.data_polling = False
+        self.watch_job(None)
+        self.jobs.clear()
+        self.data_plot.clear()
+        self.data_curves.clear()
+        self.file_label.setText("Select a case file from the tree")
+        self.editor.clear()
+        self.editor.setReadOnly(True)
+        self.editor.document().setModified(False)
 
     def refresh(self):
         self.request("cases")
@@ -554,21 +609,21 @@ class Window(QMainWindow):
             self.request("cancel", job=self.current_job)
 
     def select_job(self, item, column):
-        identifier = item.data(0, Qt.ItemDataRole.UserRole)
+        self.watch_job(item.data(0, Qt.ItemDataRole.UserRole))
+
+    def watch_job(self, identifier):
         if identifier != self.current_job:
             self.current_job = identifier
-            self.job_offsets[identifier] = 0
+            self.job_offset = 0
             self.monitor = Monitor()
             self.plot.clear()
             self.curves.clear()
 
     def poll(self):
-        if self.remote and self.remote.isRunning() and self.current_job and not self.polling:
+        if self.info and self.current_job and not self.polling:
             self.polling = True
-            self.request(
-                "watch", job=self.current_job, offset=self.job_offsets.get(self.current_job, 0)
-            )
-        if self.remote and self.remote.isRunning() and self.data_file and not self.data_polling:
+            self.request("watch", job=self.current_job, offset=self.job_offset)
+        if self.info and self.data_file and not self.data_polling:
             self.data_polling = True
             self.request("tail_file", case=self.case, path=self.data_file, offset=self.data_offset)
 
@@ -685,12 +740,21 @@ class Window(QMainWindow):
             self.plotter.add_mesh(self.dataset, scalars=name, show_scalar_bar=True)
         self.plotter.camera_position = camera
 
+    def plot_samples(self, plot, curves, series):
+        for index, (name, samples) in enumerate(series.items()):
+            if name not in curves:
+                color = QColor.fromHsv((index * 79) % 360, 200, 165)
+                curves[name] = plot.plot(name=name, pen=color)
+            x, y = zip(*samples)
+            curves[name].setData(x, y)
+
     def on_result(self, action, envelope):
         request, data = envelope["request"], envelope["data"]
         if request.get("case") and request["case"] != self.case:
             return
         if action in {"install", "configure"}:
-            self.on_connected(data)
+            self.install_in_progress = False
+            self.update_server_info(data)
         elif action == "cases":
             existing = {
                 self.files.topLevelItem(i).text(0) for i in range(self.files.topLevelItemCount())
@@ -701,12 +765,7 @@ class Window(QMainWindow):
                     node.setData(0, Qt.ItemDataRole.UserRole, (name, None))
                     self.files.addTopLevelItem(node)
         elif action == "create_case":
-            self.case = request["name"]
-            self.current_file = None
-            self.current_job = None
-            self.data_file = None
-            self.editor.clear()
-            self.editor.document().setModified(False)
+            self.select_case(request["name"])
             self.refresh()
         elif action == "files":
             for index in range(self.files.topLevelItemCount()):
@@ -732,11 +791,7 @@ class Window(QMainWindow):
             elif request["path"] == self.current_file:
                 self.show_file(data, request["path"])
         elif action == "start_job":
-            self.current_job = data["id"]
-            self.job_offsets[self.current_job] = 0
-            self.monitor = Monitor()
-            self.plot.clear()
-            self.curves.clear()
+            self.watch_job(data["id"])
             self.jobs.clear()
             item = QTreeWidgetItem([data["operation"], data["status"]])
             item.setData(0, Qt.ItemDataRole.UserRole, data["id"])
@@ -749,20 +804,15 @@ class Window(QMainWindow):
                 item.setData(0, Qt.ItemDataRole.UserRole, record["id"])
                 self.jobs.addTopLevelItem(item)
             if data and not self.current_job:
-                self.current_job = data[0]["id"]
+                self.watch_job(data[0]["id"])
         elif action == "watch":
             self.polling = False
             if request["job"] != self.current_job:
                 return
-            self.job_offsets[self.current_job] = data["offset"]
+            self.job_offset = data["offset"]
             if data["text"]:
                 self.log(data["text"])
-                for index, (name, samples) in enumerate(self.monitor.feed(data["text"]).items()):
-                    if name not in self.curves:
-                        color = QColor.fromHsv((index * 79) % 360, 200, 165)
-                        self.curves[name] = self.plot.plot(name=name, pen=color)
-                    x, y = zip(*samples)
-                    self.curves[name].setData(x, y)
+                self.plot_samples(self.plot, self.curves, self.monitor.feed(data["text"]))
             for index in range(self.jobs.topLevelItemCount()):
                 item = self.jobs.topLevelItem(index)
                 if item.data(0, Qt.ItemDataRole.UserRole) == self.current_job:
@@ -776,12 +826,10 @@ class Window(QMainWindow):
                 self.data_monitor = TableMonitor()
                 self.data_plot.clear()
                 self.data_curves.clear()
-            for index, (name, samples) in enumerate(self.data_monitor.feed(data["text"]).items()):
-                if name not in self.data_curves:
-                    color = QColor.fromHsv((index * 79) % 360, 200, 165)
-                    self.data_curves[name] = self.data_plot.plot(name=name, pen=color)
-                x, y = zip(*samples)
-                self.data_curves[name].setData(x, y)
+            if data["text"]:
+                self.plot_samples(
+                    self.data_plot, self.data_curves, self.data_monitor.feed(data["text"])
+                )
         elif action == "upload":
             self.refresh()
         elif action == "download":
