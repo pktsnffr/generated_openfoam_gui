@@ -187,3 +187,99 @@ def test_case_tree_monitor_and_job_advancement_keep_solver_history(tmp_path, mon
     assert list(window.curves["p"].getData()[0]) == [1, 2]
     window.close()
     app.processEvents()
+
+
+def test_install_visibility_case_operations_and_deleted_tree(tmp_path, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setattr(QStandardPaths, "writableLocation", lambda _: str(tmp_path))
+    app = QApplication.instance() or QApplication([])
+    window = Window()
+    window.request = Mock()
+    assert not window.install_action.isVisible()
+    info = {
+        "openfoam": {"found": True, "version": "14"},
+        "workspace": "/cases",
+        "mesh_editor": True,
+    }
+    window.update_server_info(info)
+    assert not window.install_action.isVisible()
+    window.update_server_info({**info, "openfoam": {"found": False}})
+    assert window.install_action.isVisible()
+    window.on_result("cases", {"request": {}, "data": ["first", "second"]})
+    window.select_case("first")
+    window.on_result(
+        "history", {"request": {"case": "first"}, "data": [{"time": 0, "message": "created first"}]}
+    )
+    window.log("first log")
+    assert window.operations.count() == 1
+    window.select_case("second")
+    window.refresh()
+    window.request.assert_any_call("history", case="second")
+    assert window.operations.count() == 0
+    assert not window.console.toPlainText()
+    window.on_result(
+        "history", {"request": {"case": "first"}, "data": [{"time": 0, "message": "stale first"}]}
+    )
+    assert window.operations.count() == 0
+    window.on_result("cases", {"request": {}, "data": ["second"]})
+    assert window.files.topLevelItemCount() == 1
+    window.update_case_tree("second", [{"path": "processor0/0/U"}])
+    window.update_case_tree("second", [])
+    assert window.files.topLevelItem(0).childCount() == 0
+    window.on_result("cases", {"request": {}, "data": []})
+    assert window.case is None
+    window.close()
+    app.processEvents()
+
+
+def test_graphical_boundary_edits_survive_patch_switch_and_json(tmp_path, monkeypatch):
+    import json
+
+    from foamdesk.client.viewport import Viewport
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setattr(QStandardPaths, "writableLocation", lambda _: str(tmp_path))
+    monkeypatch.setattr(Viewport, "load", Mock())
+    app = QApplication.instance() or QApplication([])
+    window = Window()
+    window.request = Mock()
+    window.select_case("edited")
+    data = {
+        "revisions": {},
+        "vertices": [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]],
+        "scale": [1, 1, 1],
+        "blocks": [],
+        "surfaces": [],
+        "inside_point": [0, 0, 0],
+        "patches": [
+            {"name": "inlet", "original": "inlet", "type": "patch", "faces": [[0, 1, 2, 3]]},
+            {"name": "outlet", "original": "outlet", "type": "patch", "faces": []},
+        ],
+        "fields": [
+            {
+                "path": "0/U",
+                "boundaries": {"inlet": {"type": "fixedValue"}, "outlet": {"type": "zeroGradient"}},
+            }
+        ],
+    }
+    editor = window.mesh_editor
+    editor.load(data)
+    assert not editor.dirty
+    editor.patches.selectRow(0)
+    editor.condition_type.setCurrentText("fixedValue")
+    editor.condition_value.setText("uniform (2 0 0)")
+    editor.apply_condition()
+    editor.patches.selectRow(1)
+    editor.patches.item(0, 0).setText("feed")
+    editor.save()
+    (action,) = window.request.call_args.args
+    submitted = json.loads(json.dumps(window.request.call_args.kwargs["settings"]))
+    assert action == "save_mesh_settings"
+    assert submitted["patches"][0]["name"] == "feed"
+    assert submitted["fields"][0]["boundaries"]["inlet"]["value"]["__foam_tokens__"] == [
+        "uniform",
+        [2, 0, 0],
+    ]
+    editor.dirty = False
+    window.close()
+    app.processEvents()

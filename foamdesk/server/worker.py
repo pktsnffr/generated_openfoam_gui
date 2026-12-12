@@ -67,6 +67,10 @@ def main():
                 exit_code=code,
                 finished=time.time(),
             )
+            if record["operation"] == "clear":
+                root = Path(record.get("case_root", record["cwd"]))
+                if root.is_dir():
+                    (root / "case.foam").touch()
     except Exception as error:
         if process and process.poll() is None:
             os.killpg(process.pid, signal.SIGKILL)

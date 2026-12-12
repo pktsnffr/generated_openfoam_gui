@@ -22,11 +22,16 @@ def write_case_zip(service, case, output):
     with service.case_lock(case):
         if any(job["status"] in ACTIVE_JOBS for job in service.list_jobs(case)):
             raise ValueError("Wait for the case's active job to finish before downloading its ZIP")
+        service.relocate_backups(case)
         with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED, compresslevel=3) as archive:
             for directory, folders, files in os.walk(root, onerror=raise_walk_error):
                 parent = Path(directory)
                 archive.write(parent, parent.relative_to(root.parent).as_posix())
-                folders[:] = sorted(name for name in folders if not name.startswith(".foamdesk-"))
+                folders[:] = sorted(
+                    name
+                    for name in folders
+                    if name == ".foamdesk-backups" or not name.startswith(".foamdesk-")
+                )
                 links = [name for name in folders if (parent / name).is_symlink()]
                 for name in sorted([*files, *links]):
                     if name.startswith(".foamdesk-") or re.search(r"\.upload-[0-9a-f]{32}$", name):

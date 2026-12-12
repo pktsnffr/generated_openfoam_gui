@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from pathlib import Path
 from foamdesk import __version__
 
 from .installer import installation_plan
+from .meshing import Meshing
 from .runtime import (
     ACTIVE_JOBS,
     PROTOCOL_VERSION,
@@ -94,6 +96,8 @@ class Service:
         self.jobs = self.state / "jobs"
         self.cases.mkdir(exist_ok=True)
         self.jobs.mkdir(exist_ok=True)
+        self.histories = self.state / "history"
+        self.histories.mkdir(exist_ok=True)
         self.config_path = self.state / "config.json"
         self.config = json.loads(self.config_path.read_text()) if self.config_path.exists() else {}
         self.bashrc = find_bashrc(self.config.get("bashrc"))
@@ -113,6 +117,32 @@ class Service:
             raise ValueError("File path escapes the case")
         return path
 
+    def backup_path(self, case, path):
+        relative = self.file_path(case, path).relative_to(self.case_path(case)).as_posix()
+        return self.file_path(case, f".foamdesk-backups/{relative}.foamdesk-backup")
+
+    def relocate_backups(self, case):
+        # OpenFOAM treats ordinary backup files in a time folder as extra fields.
+        root = self.case_path(case)
+        for folder, directories, files in os.walk(root):
+            directories[:] = [
+                name
+                for name in directories
+                if not name.startswith(".") and not (Path(folder) / name).is_symlink()
+            ]
+            for name in files:
+                if not name.endswith(".foamdesk-backup"):
+                    continue
+                old = Path(folder) / name
+                if old.is_symlink():
+                    continue
+                original = old.relative_to(root).as_posix().removesuffix(".foamdesk-backup")
+                target = self.backup_path(case, original)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists():
+                    target = target.with_name(target.name + f".legacy-{uuid.uuid4().hex}")
+                os.replace(old, target)
+
     def dispatch(self, method, params):
         methods = {
             "hello": self.hello,
@@ -131,17 +161,82 @@ class Service:
             "graceful_stop": self.graceful_stop,
             "transfer_path": self.transfer_path,
             "tail_file": self.tail_file,
+            "mesh_settings": lambda case: Meshing(self, case).state(),
+            "save_mesh_settings": lambda case, settings: Meshing(self, case).apply(settings),
+            "file_snapshot": self.file_snapshot,
+            "history": self.history,
+            "uploaded": self.uploaded,
+            "register_geometry": self.register_geometry,
         }
         if method not in methods:
             raise ValueError(f"Unknown method {method}")
         if (
-            method in {"start_job", "save_file", "graceful_stop"}
+            method
+            in {
+                "start_job",
+                "save_file",
+                "graceful_stop",
+                "save_mesh_settings",
+                "register_geometry",
+            }
             or (method == "entry" and params.get("value") is not None)
             or (method == "transfer_path" and params.get("upload"))
         ):
             with self.case_lock(params["case"]):
-                return methods[method](**params)
-        return methods[method](**params)
+                result = methods[method](**params)
+        else:
+            result = methods[method](**params)
+        if method in {"save_file", "save_mesh_settings", "start_job", "graceful_stop"} or (
+            method == "entry" and params.get("value") is not None
+        ):
+            detail = (
+                params.get("path")
+                or params.get("operation")
+                or "mesh dictionaries and initial fields"
+            )
+            if method == "start_job" and params.get("arguments"):
+                detail += " " + shlex.join(params["arguments"])
+            self.record_history(params["case"], f"{method}: {detail}")
+        return result
+
+    def record_history(self, case, message):
+        self.case_path(case)
+        with (self.histories / f"{case}.jsonl").open("a") as stream:
+            stream.write(json.dumps({"time": time.time(), "message": message}) + "\n")
+
+    def history(self, case):
+        self.case_path(case)
+        path = self.histories / f"{case}.jsonl"
+        if not path.exists():
+            return []
+        from collections import deque
+
+        with path.open() as stream:
+            return [json.loads(line) for line in deque(stream, maxlen=1000)]
+
+    def uploaded(self, case, path):
+        self.transfer_path(case, path)
+        self.record_history(case, f"Uploaded geometry: {path}")
+        return {"saved": path}
+
+    def register_geometry(self, case, path, regions):
+        editor = Meshing(self, case)
+        settings = editor.state()
+        surface = next((item for item in settings["surfaces"] if item["file"] == path), None)
+        if surface is None:
+            raise ValueError("Upload a supported geometry file into this case first")
+        surface.update(enabled=True, regions={name: name for name in regions})
+        template = next((p["name"] for p in settings["patches"] if p["type"] == "wall"), None)
+        import copy
+
+        for field in settings["fields"]:
+            for name in regions:
+                field["boundaries"].setdefault(
+                    name, copy.deepcopy(field["boundaries"].get(template, {"type": "zeroGradient"}))
+                )
+        result = editor.apply(settings)
+        self.record_history(case, f"Registered geometry and boundary regions: {path}")
+        return result
 
     @contextmanager
     def case_lock(self, case):
@@ -171,6 +266,7 @@ class Service:
             "build": Path(__file__).resolve().parents[2].name,
             "agent_version": __version__,
             "case_zip": True,
+            "mesh_editor": True,
             "openfoam": foam,
             "installation": installation_plan(),
             "workspace": str(self.cases),
@@ -220,10 +316,12 @@ class Service:
         temporary = Path(tempfile.mkdtemp(prefix=".case-", dir=self.cases))
         try:
             shutil.copytree(origin, temporary, dirs_exist_ok=True, symlinks=False)
+            (temporary / "case.foam").write_bytes(b"")
             os.rename(temporary, destination)
         finally:
             if temporary.exists():
                 shutil.rmtree(temporary)
+        self.record_history(name, f"Created case from {tutorial or source}")
         return self.files(name)
 
     def files(self, case):
@@ -254,9 +352,15 @@ class Service:
                 except FileNotFoundError:
                     continue  # The solver can discard old time files while listing the case.
                 result.append({"path": path.relative_to(root).as_posix(), "size": size})
-            if len(result) > 20000:
-                raise ValueError("Case contains over 20,000 entries. Use a smaller imported case.")
         return result
+
+    def file_snapshot(self, case, known_revision=None):
+        entries = self.files(case)
+        # Tree structure is unchanged when a solver only appends to existing files.
+        stamp = revision(
+            json.dumps([(item["path"], item.get("directory", False)) for item in entries]).encode()
+        )
+        return {"revision": stamp, "entries": entries if stamp != known_revision else None}
 
     def prepare_decomposition(self, case, processes):
         relative = "system/decomposeParDict"
@@ -332,7 +436,9 @@ class Service:
                 # Foundation 14 preserves function entries unless -expand is requested.
                 run_foam(self.bashrc, ["foamDictionary", str(temporary)])
             if current is not None:
-                atomic_write(file.with_name(file.name + ".foamdesk-backup"), current)
+                backup = self.backup_path(case, path)
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write(backup, current)
                 temporary.chmod(file.stat().st_mode & 0o777)
             os.replace(temporary, file)
         finally:
@@ -405,11 +511,22 @@ class Service:
         job_file = self.job_record(request_id)
         if job_file.exists():
             return json.loads(job_file.read_text())
-        if operation not in OPERATIONS and operation != "custom":
+        if operation not in OPERATIONS and operation not in {"custom", "clear"}:
             raise ValueError("Unsupported job operation")
         if any(r["status"] in ACTIVE_JOBS for r in self.list_jobs(case)):
             raise ValueError("A job is already active for this case")
-        if operation == "custom":
+        self.relocate_backups(case)
+        root = self.case_path(case)
+        job_cwd = root
+        if operation == "clear":
+            if not arguments or len(arguments) != 1:
+                raise ValueError("Select the case Allclean script")
+            script = self.file_path(case, arguments[0])
+            if script.name.lower() != "allclean" or not script.is_file():
+                raise ValueError("Select an Allclean file inside the case")
+            arguments = ["bash", str(script)]
+            job_cwd = script.parent
+        elif operation == "custom":
             if not arguments or not all(
                 isinstance(arg, str) and "\x00" not in arg for arg in arguments
             ):
@@ -431,7 +548,6 @@ class Service:
         # Validate the environment before persisting a job which cannot start.
         if not environment(self.bashrc)["found"]:
             raise ValueError("A working OpenFOAM installation is required")
-        root = self.case_path(case)
         if not (root / "system/controlDict").exists():
             raise ValueError("The case has no controlDict")
         if operation in {"postprocess", "export"} and result_time is not None:
@@ -482,7 +598,8 @@ class Service:
             "before": before,
             "cpus": count,
             "bashrc": self.bashrc,
-            "cwd": str(root),
+            "cwd": str(job_cwd),
+            "case_root": str(root),
             "log": str(self.jobs / f"{request_id}.log"),
         }
         atomic_json(job_file, record)
@@ -558,6 +675,8 @@ class Service:
                     "The latest export has not completed successfully. Check its job status."
                 )
         if upload:
+            if any(record["status"] in ACTIVE_JOBS for record in self.list_jobs(case)):
+                raise ValueError("Wait for the active case operation before uploading geometry")
             if not any(
                 file.is_relative_to(self.file_path(case, folder)) for folder in GEOMETRY_FOLDERS
             ):

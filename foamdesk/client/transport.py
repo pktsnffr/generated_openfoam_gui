@@ -156,7 +156,8 @@ class Remote(QThread):
             self.sftp = await self.connection.start_sftp_client()
             self.state = await self.sftp.realpath(".") + "/.local/share/foamdesk"
             stage = "Deploying remote agent"
-            self.connected.emit(await self.deploy())
+            self.agent_info = await self.deploy()
+            self.connected.emit(self.agent_info)
             await self.connection.wait_closed()
         except Exception as error:
             self.error.emit(f"{stage}: {str(error) or type(error).__name__}")
@@ -533,6 +534,8 @@ class Remote(QThread):
             elif action in {"download", "upload"}:
                 local = params.pop("local")
                 view = params.pop("view", False)
+                params.pop("target", None)
+                regions = params.pop("regions", None)
                 if view:
                     local = await self.download_result(params["case"], params["path"], local)
                 else:
@@ -541,6 +544,12 @@ class Remote(QThread):
                         await self.download(info["path"], local)
                     else:
                         await self.upload(local, info["path"], replace=True)
+                        if getattr(self, "agent_info", {}).get("mesh_editor"):
+                            await self.rpc("uploaded", **params)
+                            if regions is not None:
+                                await self.rpc(
+                                    "register_geometry", timeout=180, regions=regions, **params
+                                )
                 result = local
             elif action == "install_log":
                 await self.download(self.state + "/OpenFoamInstallLog.txt", params["local"])
@@ -549,7 +558,8 @@ class Remote(QThread):
                 await self.download_case_zip(params["case"], params["local"])
                 result = params["local"]
             else:
-                result = await self.rpc(action, **params)
+                timeout = 180 if action in {"mesh_settings", "save_mesh_settings"} else 45
+                result = await self.rpc(action, timeout=timeout, **params)
             self.result.emit(action, {"request": original, "data": result})
         except Exception as error:
             self.error.emit(f"{action}: {error}")
