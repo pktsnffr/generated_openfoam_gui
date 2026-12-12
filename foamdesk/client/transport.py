@@ -5,11 +5,13 @@ import gzip
 import hashlib
 import json
 import posixpath
+import re
 import shlex
-import shutil
 import sys
 import uuid
 import warnings
+import zipfile
+from contextlib import contextmanager, suppress
 from pathlib import Path, PurePosixPath
 from xml.etree import ElementTree
 
@@ -18,7 +20,8 @@ import zmq
 import zmq.asyncio
 from PySide6.QtCore import QThread, Signal
 
-from foamdesk.server.runtime import AUTH_PROMPT, PROTOCOL_VERSION
+from foamdesk import __version__
+from foamdesk.server.runtime import ACTIVE_JOBS, AUTH_PROMPT, PROTOCOL_VERSION
 
 PROFILE_FIELDS = ("host", "port", "user", "key")
 VTK_COLLECTIONS = {".vtm", ".pvd", ".pvtu", ".pvtp", ".pvts", ".pvtr", ".pvti"}
@@ -37,6 +40,7 @@ class Remote(QThread):
         self.settings = settings.copy()
         self.local_state = Path(local_state)
         self.loop = None
+        self.session_task = None
         self.connection = None
         self.sftp = None
         self.socket = None
@@ -44,6 +48,8 @@ class Remote(QThread):
         self.secret = None
         self.endpoint = None
         self.context = None
+        self.stopping = False
+        self.requests = set()
 
     def run(self):
         if sys.platform == "win32":
@@ -65,14 +71,18 @@ class Remote(QThread):
     async def ask(self, title, message, password=False):
         self.secret = asyncio.get_running_loop().create_future()
         self.prompt.emit(title, message, password)
-        return await self.secret
+        try:
+            return await self.secret
+        finally:
+            self.secret = None
 
     def answer(self, value):
-        if self.loop and self.loop.is_running() and self.secret:
+        prompt = self.secret
+        if self.loop and self.loop.is_running() and prompt:
 
             def finish():
-                if not self.secret.done():
-                    self.secret.set_result(value)
+                if not prompt.done():
+                    prompt.set_result(value)
 
             self.loop.call_soon_threadsafe(finish)
 
@@ -117,6 +127,8 @@ class Remote(QThread):
         passphrase = self.settings.pop("passphrase", None)
         stage = "SSH connection"
         try:
+            if self.stopping:
+                return
             host, port = self.settings["host"], self.settings["port"] or ()
             key = await self.verify_host(host, port)
             options = {
@@ -149,33 +161,47 @@ class Remote(QThread):
         except Exception as error:
             self.error.emit(f"{stage}: {str(error) or type(error).__name__}")
         finally:
+            self.stopping = True
+            tasks = tuple(self.requests)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
             self.detach()
             if self.context:
                 self.context.term()
-            if self.connection:
-                self.connection.close()
-                await self.connection.wait_closed()
-            self.disconnected.emit()
+            try:
+                if self.sftp:
+                    self.sftp.exit()
+                    await self.sftp.wait_closed()
+            finally:
+                try:
+                    if self.connection:
+                        self.connection.close()
+                        await self.connection.wait_closed()
+                finally:
+                    self.disconnected.emit()
 
     async def stream(self, command):
-        process = await self.connection.create_process(command, stderr=asyncssh.STDOUT)
-        pending = ""
-        while True:
-            chunk = await process.stdout.read(4096)
-            if not chunk:
-                break
-            self.output.emit(chunk)
-            pending += chunk
-            while AUTH_PROMPT in pending:
-                pending = pending.split(AUTH_PROMPT, 1)[1]
-                answer = await self.ask("Server authentication", "Remote sudo password", True)
-                if answer is None:
+        async with self.connection.create_process(command, stderr=asyncssh.STDOUT) as process:
+            pending = ""
+            try:
+                while chunk := await process.stdout.read(4096):
+                    self.output.emit(chunk)
+                    pending += chunk
+                    while AUTH_PROMPT in pending:
+                        pending = pending.split(AUTH_PROMPT, 1)[1]
+                        answer = await self.ask(
+                            "Server authentication", "Remote sudo password", True
+                        )
+                        if answer is None:
+                            raise ValueError("Installation authentication was cancelled")
+                        process.stdin.write(answer + "\n")
+                        answer = None
+                    pending = pending[-len(AUTH_PROMPT) :]
+                result = await process.wait()
+            finally:
+                if process.exit_status is None:
                     process.terminate()
-                    raise ValueError("Installation authentication was cancelled")
-                process.stdin.write(answer + "\n")
-                answer = None
-            pending = pending[-len(AUTH_PROMPT) :]
-        result = await process.wait()
         if result.exit_status:
             raise ValueError(f"Remote command failed ({result.exit_status}). See the log output.")
 
@@ -185,14 +211,79 @@ class Remote(QThread):
         digest = hashlib.sha256(
             b"".join(p.name.encode() + p.read_bytes() for p in files)
         ).hexdigest()[:16]
-        self.release = self.state + "/releases/" + digest
-        self.python = self.release + "/.venv/bin/python"
         endpoint_path = self.state + "/endpoint.json"
-        self.context = zmq.asyncio.Context()
+        if self.context is None or self.context.closed:
+            self.context = zmq.asyncio.Context()
         previous = await self.probe(endpoint_path)
-        if previous and previous["build"] == digest:
-            return previous
+        if previous:
+            version = previous.get("agent_version", "0.1.0")
+            if previous["build"] == digest or tuple(map(int, version.split("."))) >= tuple(
+                map(int, __version__.split("."))
+            ):
+                return self.use_agent(previous)
+            if await self.active_jobs():
+                return self.defer_upgrade(previous)
 
+        self.use_release(digest)
+        await self.prepare_payload(package, files)
+        if previous:
+            # Legacy agents ignore require_idle. Check again before asking them to stop.
+            if (
+                await self.active_jobs()
+                or not (await self.rpc("shutdown", require_idle=True))["stopping"]
+            ):
+                return self.defer_upgrade(previous)
+            self.detach()
+            await self.wait_agent_lock()
+            if "agent_version" not in previous and await self.legacy_job_started():
+                self.use_release(previous["build"])
+                info = await self.start_agent(endpoint_path, previous["build"])
+                return self.defer_upgrade(info)
+            self.output.emit(f"Updating the remote agent to {__version__}…\n")
+        return await self.start_agent(endpoint_path, digest)
+
+    def use_release(self, build):
+        if not re.fullmatch(r"[0-9a-f]{16}", build):
+            raise ValueError("Agent is outside a managed FoamDesk release")
+        self.release = self.state + "/releases/" + build
+        self.python = self.release + "/.venv/bin/python"
+
+    def use_agent(self, agent):
+        self.use_release(agent["build"])
+        return agent
+
+    async def active_jobs(self):
+        return any(job["status"] in ACTIVE_JOBS for job in await self.rpc("jobs"))
+
+    def defer_upgrade(self, agent):
+        self.output.emit(
+            "Remote agent update deferred while server jobs are active. Reconnect when idle.\n"
+        )
+        return self.use_agent(agent)
+
+    async def wait_agent_lock(self):
+        script = "import fcntl,sys; lock=open(sys.argv[1],'a'); fcntl.flock(lock, fcntl.LOCK_EX)"
+        await self.connection.run(
+            shlex.join([self.python, "-c", script, self.state + "/agent.lock"]),
+            check=True,
+            timeout=10,
+        )
+
+    async def legacy_job_started(self):
+        # Check the durable queue after the stopped legacy agent can no longer accept work.
+        script = (
+            "import sys; from foamdesk.server.service import Service, ACTIVE_JOBS; "
+            "sys.exit(75 if any(job['status'] in ACTIVE_JOBS for job in Service(sys.argv[1]).list_jobs()) else 0)"
+        )
+        result = await self.connection.run(
+            f"cd {shlex.quote(self.release)} && exec "
+            + shlex.join([self.python, "-c", script, self.state]),
+            check=False,
+            timeout=15,
+        )
+        return result.exit_status != 0
+
+    async def prepare_payload(self, package, files):
         preflight = await self.connection.run(
             "python3 -c "
             + shlex.quote(
@@ -238,21 +329,14 @@ class Remote(QThread):
                     ["python3", "-c", lock_script, self.release + "/bootstrap.lock", bootstrap]
                 )
             )
-        if previous:
-            await self.rpc("shutdown")
-            self.detach()
+
+    async def start_agent(self, endpoint_path, digest):
         command = (
             f"cd {shlex.quote(self.release)} && {{ nohup {shlex.quote(self.python)} "
             f"-m foamdesk.server.agent --state {shlex.quote(self.state)} "
             f">>{shlex.quote(self.state + '/agent.log')} 2>&1 < /dev/null & }}"
         )
         self.output.emit("Starting and checking remote agent…\n")
-        # Wait until the old process removes its endpoint before starting the new one.
-        if previous:
-            for _ in range(40):
-                if not await self.sftp.exists(endpoint_path):
-                    break
-                await asyncio.sleep(0.25)
         await self.connection.run(command, check=True)
         for _ in range(40):
             info = await self.probe(endpoint_path)
@@ -312,17 +396,51 @@ class Remote(QThread):
                     if replace or not await self.sftp.exists(destination):
                         raise
         finally:
-            if await self.sftp.exists(temporary):
+            with suppress(asyncssh.SFTPNoSuchFile, asyncssh.SFTPConnectionLost):
                 await self.sftp.remove(temporary)
 
-    async def download(self, remote, local):
+    @staticmethod
+    @contextmanager
+    def download_target(local):
         Path(local).parent.mkdir(parents=True, exist_ok=True)
         temporary = Path(f"{local}.{uuid.uuid4().hex}.partial")
         try:
-            await self.sftp.get(remote, temporary)
+            yield temporary
             temporary.replace(local)
         finally:
             temporary.unlink(missing_ok=True)
+
+    async def download(self, remote, local):
+        with self.download_target(local) as temporary:
+            await self.sftp.get(remote, temporary)
+
+    async def download_case_zip(self, case, local):
+        command = f"cd {shlex.quote(self.release)} && exec " + shlex.join(
+            [
+                self.python,
+                "-m",
+                "foamdesk.server.archive",
+                "--state",
+                self.state,
+                "--case",
+                case,
+            ]
+        )
+        with self.download_target(local) as temporary:
+            async with self.connection.create_process(command, encoding=None) as process:
+                try:
+                    with temporary.open("wb") as archive:
+                        while chunk := await process.stdout.read(65536):
+                            archive.write(chunk)
+                    result = await process.wait()
+                finally:
+                    if process.exit_status is None:
+                        process.terminate()
+            if result.exit_status != 0:
+                detail = (result.stderr or b"").decode(errors="replace").strip()
+                raise ValueError(detail or "The server stopped while preparing the case ZIP")
+            if not zipfile.is_zipfile(temporary):
+                raise ValueError("The server did not return a complete case ZIP")
 
     async def download_result(self, case, path, local):
         local = Path(local)
@@ -361,7 +479,9 @@ class Remote(QThread):
         if local.suffix.lower() == ".gz":
             expanded = local.with_suffix("")
             with gzip.open(local, "rb") as source, expanded.open("wb") as target:
-                shutil.copyfileobj(source, target)
+                while chunk := source.read(65536):
+                    target.write(chunk)
+                    await asyncio.sleep(0)
             local = expanded
         return str(local)
 
@@ -389,17 +509,23 @@ class Remote(QThread):
             return response["result"]
 
     def submit(self, action, **params):
-        if not self.loop or not self.connection or self.connection.is_closed():
+        if self.stopping or not self.loop or not self.connection or self.connection.is_closed():
             self.error.emit("Connect to a server first")
             return
-        asyncio.run_coroutine_threadsafe(self.perform(action, params), self.loop)
+        self.loop.call_soon_threadsafe(self.start_request, action, params)
+
+    def start_request(self, action, params):
+        if not self.stopping:
+            task = asyncio.create_task(self.perform(action, params))
+            self.requests.add(task)
+            task.add_done_callback(self.requests.discard)
 
     async def perform(self, action, params):
         original = dict(params)
         try:
             if action == "install":
                 command = (
-                    f"cd {shlex.quote(self.release)} && {shlex.quote(self.python)} "
+                    f"cd {shlex.quote(self.release)} && exec {shlex.quote(self.python)} "
                     f"-m foamdesk.server.installer --state {shlex.quote(self.state)} --yes"
                 )
                 await self.stream(command)
@@ -419,6 +545,9 @@ class Remote(QThread):
             elif action == "install_log":
                 await self.download(self.state + "/OpenFoamInstallLog.txt", params["local"])
                 result = params["local"]
+            elif action == "case_zip":
+                await self.download_case_zip(params["case"], params["local"])
+                result = params["local"]
             else:
                 result = await self.rpc(action, **params)
             self.result.emit(action, {"request": original, "data": result})
@@ -426,5 +555,8 @@ class Remote(QThread):
             self.error.emit(f"{action}: {error}")
 
     def stop(self):
-        if self.loop and self.loop.is_running():
+        if self.stopping:
+            return
+        self.stopping = True
+        if self.session_task and self.loop and self.loop.is_running():
             self.loop.call_soon_threadsafe(self.session_task.cancel)

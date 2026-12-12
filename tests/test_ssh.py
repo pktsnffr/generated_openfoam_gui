@@ -3,10 +3,17 @@
 import asyncio
 import os
 import shlex
+import shutil
 import socket
+import time
+import uuid
+import zipfile
+from pathlib import Path
 
 import asyncssh
+import pytest
 
+from foamdesk import __version__
 from foamdesk.client.transport import Remote
 from foamdesk.server.runtime import AUTH_PROMPT, atomic_json
 
@@ -20,6 +27,8 @@ async def ssh_scenario(tmp_path):
     client_key = asyncssh.generate_private_key("ssh-ed25519")
     home = tmp_path / "remote-home"
     home.mkdir()
+    slow_read = asyncio.Event()
+    slow_download = False
 
     class Server(asyncssh.SSHServer):
         def begin_auth(self, username):
@@ -43,6 +52,12 @@ async def ssh_scenario(tmp_path):
         def posix_rename(self, oldpath, newpath):
             raise asyncssh.SFTPOpUnsupported("Test server only supports standard SFTP rename")
 
+        async def read(self, file_obj, offset, size):
+            if slow_download and os.fsdecode(file_obj.name).endswith("mesh.bin"):
+                slow_read.set()
+                await asyncio.sleep(0.5)
+            return super().read(file_obj, offset, size)
+
     async def execute(channel):
         environment = dict(os.environ)
         environment.update(PIP_CACHE_DIR=str(home / ".cache"))
@@ -52,18 +67,24 @@ async def ssh_scenario(tmp_path):
             env=environment,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
+            stderr=asyncio.subprocess.PIPE,
         )
 
         async def input_pump():
             while data := await channel.stdin.read(4096):
-                process.stdin.write(data.encode())
+                process.stdin.write(data)
                 await process.stdin.drain()
+
+        async def output_pump(reader, writer):
+            while data := await reader.read(4096):
+                writer.write(data)
 
         pump = asyncio.create_task(input_pump())
         try:
-            while data := await process.stdout.read(4096):
-                channel.stdout.write(data.decode(errors="replace"))
+            await asyncio.gather(
+                output_pump(process.stdout, channel.stdout),
+                output_pump(process.stderr, channel.stderr),
+            )
             channel.exit(await process.wait())
         finally:
             pump.cancel()
@@ -75,6 +96,7 @@ async def ssh_scenario(tmp_path):
         server_host_keys=[key],
         process_factory=execute,
         sftp_factory=SFTP,
+        encoding=None,
     )
     port = server.get_port()
     remote = Remote({"host": "127.0.0.1", "port": port}, tmp_path / "local")
@@ -134,9 +156,57 @@ async def ssh_scenario(tmp_path):
         await remote.socket.send(b"malformed json")
         assert not (await remote.socket.recv_json())["ok"]
         assert await remote.rpc("cases") == []
-        if os.environ.get("FOAMDESK_TEST_BASHRC"):
-            import uuid
+        latest = Path(remote.release)
+        legacy_build = "0" * 16
+        legacy = latest.with_name(legacy_build)
+        shutil.copytree(
+            latest / "foamdesk", legacy / "foamdesk", ignore=shutil.ignore_patterns("__pycache__")
+        )
+        version_file = legacy / "foamdesk/__init__.py"
+        version_file.write_text('__version__ = "0.1.0"\n')
+        service_file = legacy / "foamdesk/server/service.py"
+        service_file.write_text(
+            service_file.read_text().replace('            "agent_version": __version__,\n', "")
+        )
+        (legacy / ".venv").symlink_to(latest / ".venv", target_is_directory=True)
+        await remote.rpc("shutdown", require_idle=True)
+        await remote.wait_agent_lock()
+        remote.use_release(legacy_build)
+        old = await remote.start_agent(remote.state + "/endpoint.json", legacy_build)
+        assert "agent_version" not in old
+        job_id = str(uuid.uuid4())
+        job_file = state / "jobs" / (job_id + ".json")
+        job_info = {
+            "id": job_id,
+            "created": time.time(),
+            "status": "running",
+            "case": "archived",
+            "operation": "solve",
+            "worker_pid": os.getpid(),
+        }
+        atomic_json(job_file, job_info)
+        assert (await remote.deploy())["build"] == legacy_build
+        assert "deferred" in "".join(output)
+        assert not (await remote.rpc("shutdown", require_idle=True))["stopping"]
+        atomic_json(job_file, {**job_info, "status": "completed"})
+        assert (await remote.deploy())["agent_version"] == __version__
+        assert (await remote.rpc("jobs"))[0]["id"] == job_id
 
+        case = state / "cases/archived"
+        (case / "system").mkdir(parents=True)
+        (case / "system/controlDict").write_text("example case")
+        (case / "mesh.bin").write_bytes(bytes(range(256)))
+        archive = tmp_path / "saved-case.zip"
+        await remote.download_case_zip("archived", archive)
+        with zipfile.ZipFile(archive) as zipped:
+            assert zipped.read("archived/system/controlDict") == b"example case"
+            assert zipped.read("archived/mesh.bin") == bytes(range(256))
+        with pytest.raises(ValueError, match="No such file"):
+            await remote.download_case_zip("missing", archive)
+        assert zipfile.is_zipfile(archive)
+        assert not list(tmp_path.glob("*.partial"))
+
+        if os.environ.get("FOAMDESK_TEST_BASHRC"):
             import pyvista as pv
 
             await remote.rpc("create_case", name="through-ssh")
@@ -179,6 +249,45 @@ async def ssh_scenario(tmp_path):
             )
             assert view.endswith("result.vtm")
             assert pv.read(view)[0].n_points > 0
+
+        key_file = tmp_path / "session-key"
+        key_file.write_bytes(client_key.export_private_key())
+        key_file.chmod(0o600)
+        session_remote = Remote(
+            {"host": "127.0.0.1", "port": port, "user": "test", "key": str(key_file)},
+            tmp_path / "session-profile",
+        )
+        session_remote.ask = answer
+        connected = asyncio.Event()
+        session_remote.connected.connect(lambda info: connected.set())
+        session = asyncio.create_task(session_remote.session())
+        try:
+            await asyncio.wait_for(connected.wait(), 15)
+            slow_download = True
+            destination = tmp_path / "retained-download.bin"
+            destination.write_bytes(b"previous download")
+            session_remote.start_request(
+                "download",
+                {
+                    "case": "archived",
+                    "path": "mesh.bin",
+                    "local": str(destination),
+                },
+            )
+            await asyncio.wait_for(slow_read.wait(), 5)
+            session_remote.stop()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(session, 5)
+            assert destination.read_bytes() == b"previous download"
+            assert not list(tmp_path.glob("*.partial"))
+            assert session_remote.context.closed
+            assert session_remote.connection.is_closed()
+            assert not session_remote.requests
+            assert (await remote.rpc("hello"))["agent_version"] == __version__
+        finally:
+            if not session.done():
+                session.cancel()
+                await asyncio.gather(session, return_exceptions=True)
     finally:
         if remote.socket:
             try:

@@ -1,11 +1,14 @@
+import io
 import os
 import time
 import uuid
+import zipfile
 
 import pytest
 
 from foamdesk.client.monitor import Monitor
 from foamdesk.server import installer
+from foamdesk.server.archive import write_case_zip
 from foamdesk.server.runtime import atomic_json
 from foamdesk.server.service import Service
 
@@ -190,6 +193,51 @@ def test_real_parallel_solve_generates_decomposition_and_reconstructs(real_servi
     assert service.file_path(case, "2/vorticity").is_file()
 
 
+def test_real_geometric_decomposition_resizes_grid_to_24_cpus(real_service):
+    service = real_service
+    case = "pitzDaily"
+    path = "system/decomposeParDict"
+    original = (
+        "FoamFile\n{ format ascii; class dictionary; object decomposeParDict; }\n"
+        "numberOfSubdomains 4;\nmethod hierarchical;\n"
+        "hierarchical { n (1 4 1); order xyz; }\n"
+    )
+    service.save_file(case, path, original, None)
+    wait_job(service, service.start_job(case, "blockMesh", str(uuid.uuid4())))
+    wait_job(service, service.start_job(case, "decompose", str(uuid.uuid4()), processes=24))
+    assert service.entry(case, path, "numberOfSubdomains")["value"] == "24"
+    assert service.entry(case, path, "hierarchical/n")["value"].strip("() ").split() == [
+        "1",
+        "24",
+        "1",
+    ]
+    assert service.entry(case, path, "hierarchical/order")["value"] == "xyz"
+    assert service.file_path(case, path + ".foamdesk-backup").read_text() == original
+    assert len(list(service.case_path(case).glob("processor*"))) == 24
+
+
+def test_case_zip_contents_and_locks(service):
+    root = service.case_path("example")
+    (root / "postProcessing/empty").mkdir(parents=True)
+    (root / ".foamdesk-preview.zip").write_bytes(b"scratch")
+    (root / "0").mkdir()
+    (root / "0/U").write_bytes(b"velocity")
+    (root / "0/copiedU").symlink_to("U")
+    bundle = io.BytesIO()
+    with service.case_lock("example"), pytest.raises(ValueError, match="ZIP download"):
+        write_case_zip(service, "example", bundle)
+    write_case_zip(service, "example", bundle)
+    with zipfile.ZipFile(bundle) as archive:
+        assert "example/system/controlDict" in archive.namelist()
+        assert "example/postProcessing/empty/" in archive.namelist()
+        assert archive.read("example/0/U") == b"velocity"
+        assert archive.read("example/0/copiedU") == b"U"
+        assert "example/.foamdesk-preview.zip" not in archive.namelist()
+    (root / "outside").symlink_to(root.parent.parent)
+    with pytest.raises(ValueError, match="outside the case"):
+        write_case_zip(service, "example", io.BytesIO())
+
+
 def test_real_tutorial_catalog_and_case_geometry(real_service):
     service = real_service
     tutorial = "incompressibleFluid/oscillatingInlet"
@@ -262,6 +310,8 @@ def test_real_cancellation_and_sampled_data_replay(real_service):
             break
         time.sleep(0.2)
     assert record["status"] == "cancelled"
+    assert service.cancel(job["id"]) == {"requested": False}
+    assert not service.job_record(job["id"]).with_suffix(".cancel").exists()
     path = service.file_path("pitzDaily", "postProcessing/probes/0/U")
     path.parent.mkdir(parents=True)
     path.write_text("# Time velocity\n0 (1 2 3)\n")
