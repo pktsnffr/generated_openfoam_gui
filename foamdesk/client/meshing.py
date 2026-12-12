@@ -630,8 +630,10 @@ class MeshEditor(QWidget):
         patch = int(mesh.cell_data["patch_index"][cell])
         if patch >= 0:
             self.patches.selectRow(patch)
-            if "face_index" in mesh.cell_data:
-                self.selected_face = self.face_lookup[int(mesh.cell_data["face_index"][cell])]
+            indices = mesh.cell_data.get("face_index")
+            self.selected_face = (
+                self.face_lookup[int(indices[cell])] if indices is not None else None
+            )
         else:
             self.regions.selectRow(int(mesh.cell_data["RegionId"][cell]))
 
