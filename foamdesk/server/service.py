@@ -271,6 +271,7 @@ class Service:
             "agent_version": __version__,
             "case_zip": True,
             "mesh_editor": True,
+            "block_vertex_editing": True,
             "openfoam": foam,
             "installation": installation_plan(),
             "workspace": str(self.cases),

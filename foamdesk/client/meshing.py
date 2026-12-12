@@ -6,6 +6,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QSignalBlocker, Qt
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QGridLayout,
@@ -21,7 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from foamdesk.server.meshing import WORD, foam_text, parse_value
+from foamdesk.server.meshing import HEX_FACES, WORD, foam_text, parse_value
 
 from .geometry import read_geometry, write_geometry
 from .viewport import Viewport
@@ -61,6 +62,7 @@ class MeshEditor(QWidget):
         self.region_names = []
         self.field_patch = None
         self.selected_face = None
+        self.preview_points = None
         layout = QVBoxLayout(self)
         tools = QGridLayout()
         for index, (title, callback) in enumerate(
@@ -83,9 +85,16 @@ class MeshEditor(QWidget):
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         split = QSplitter()
-        pages = QTabWidget()
+        self.pages = QTabWidget()
         self.blocks = table(["Block", "Vertices", "Cells x", "Cells y", "Cells z"])
         self.vertices = table(["Vertex", "x", "y", "z"])
+        for widget in (self.blocks, self.vertices):
+            widget.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.blocks.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.blocks.itemSelectionChanged.connect(self.block_selected)
+        self.blocks.itemChanged.connect(self.block_selected)
+        self.vertices.itemSelectionChanged.connect(self.vertices_selected)
+        self.vertices.itemChanged.connect(self.coordinates_changed)
         self.patches = table(["Patch name", "Mesh type", "Face vertex loops (separate with ;)"])
         self.patches.itemSelectionChanged.connect(self.patch_selected)
         self.fields = table(["Field", "Boundary dictionary (OpenFOAM syntax)"])
@@ -103,6 +112,21 @@ class MeshEditor(QWidget):
             page = QWidget()
             box = QVBoxLayout(page)
             box.addWidget(widget)
+            if widget == self.blocks:
+                self.pick_corners = QCheckBox("Pick block corners in 3D")
+                self.pick_corners.toggled.connect(self.update_picking)
+                box.addWidget(self.pick_corners)
+                self.corner = QComboBox()
+                for corner in range(8):
+                    self.corner.addItem(f"Corner {corner + 1}")
+                self.corner.currentIndexChanged.connect(self.block_selected)
+                self.corner.setEnabled(False)
+                box.addWidget(self.corner)
+                hint = QLabel(
+                    "Select a block and corner, then click a vertex. Check the boundary loops after changing block connectivity."
+                )
+                hint.setWordWrap(True)
+                box.addWidget(hint)
             if widget == self.patches:
                 move = QPushButton("Move picked face to selected patch")
                 move.clicked.connect(self.move_face)
@@ -148,7 +172,7 @@ class MeshEditor(QWidget):
                         "Pick a surface to select its region. Rectangle selection: press R, drag, then R."
                     )
                 )
-            pages.addTab(page, title)
+            self.pages.addTab(page, title)
         self.inside = QLineEdit("0 0 0")
         self.inside.setPlaceholderText("Fluid point x y z, in metres")
         inside_page = QWidget()
@@ -163,11 +187,13 @@ class MeshEditor(QWidget):
             )
         )
         box.addStretch()
-        pages.addTab(inside_page, "Mesh controls")
-        split.addWidget(pages)
+        self.pages.addTab(inside_page, "Mesh controls")
+        split.addWidget(self.pages)
         self.view = Viewport(window.report_error)
         self.view.mesh_context = True
         self.view.pick = self.picked
+        self.view.overlay = self.draw_topology_overlay
+        self.pages.currentChanged.connect(self.update_picking)
         split.addWidget(self.view)
         split.setSizes([430, 800])
         layout.addWidget(split, 1)
@@ -195,6 +221,8 @@ class MeshEditor(QWidget):
         self.region_names = []
         self.field_patch = None
         self.selected_face = None
+        self.preview_points = None
+        self.pick_corners.setChecked(False)
         for widget in (
             self.blocks,
             self.vertices,
@@ -251,7 +279,7 @@ class MeshEditor(QWidget):
         wall = next((i for i, p in enumerate(data["patches"]) if p["type"] == "wall"), 0)
         self.template.setCurrentIndex(wall)
         self.fields.setRowCount(0)
-        readonly(self.blocks, (0, 1))
+        readonly(self.blocks, (0,))
         readonly(self.vertices, (0,))
         readonly(self.surfaces, (0, 2))
         if self.geometry_path:
@@ -273,9 +301,156 @@ class MeshEditor(QWidget):
         )
         if preview:
             self.preview()
+            self.block_selected()
 
     def text(self, widget, row, column):
         return widget.item(row, column).text().strip()
+
+    def selected_block(self):
+        rows = self.blocks.selectionModel().selectedRows()
+        return rows[0].row() if rows else None
+
+    def block_vertices(self, row):
+        indices = [int(index) for index in self.text(self.blocks, row, 1).split()]
+        if len(indices) != 8 or any(not 0 <= index < self.vertices.rowCount() for index in indices):
+            raise ValueError(f"Block {row} needs eight vertex IDs from the Vertices table")
+        return indices
+
+    def block_selected(self, *_):
+        block = self.selected_block()
+        self.corner.setEnabled(self.pick_corners.isChecked() and block is not None)
+        try:
+            indices = self.block_vertices(block) if block is not None else []
+        except ValueError:
+            indices = []
+        for corner in range(8):
+            label = f"Corner {corner + 1}"
+            if indices:
+                label += f" · vertex {indices[corner]}"
+            self.corner.setItemText(corner, label)
+        if indices and self.pages.currentIndex() == 0 and self.pick_corners.isChecked():
+            with QSignalBlocker(self.vertices):
+                self.vertices.selectRow(indices[self.corner.currentIndex()])
+        self.vertices_selected()
+
+    def vertices_selected(self):
+        if self.view.plotter and self.has_topology_preview():
+            self.draw_topology_selection()
+            self.view.plotter.render()
+        elif self.state and self.view.datasets and self.pages.currentIndex() in (0, 1):
+            self.preview(reset_camera=False)
+
+    def coordinates_changed(self, item):
+        if self.state and item.column() in (1, 2, 3):
+            self.preview(reset_camera=False)
+
+    def has_topology_preview(self):
+        return self.preview_points is not None and any(
+            name.startswith("blockMesh ") for name in self.view.datasets
+        )
+
+    def update_picking(self, *_):
+        vertices_page = self.pages.currentIndex() == 1
+        editing_corners = self.pages.currentIndex() == 0 and self.pick_corners.isChecked()
+        self.view.pick_actor = "block-vertices" if vertices_page or editing_corners else None
+        self.corner.setEnabled(editing_corners and self.selected_block() is not None)
+        if (
+            self.state
+            and self.view.datasets
+            and self.view.pick_actor
+            and not self.has_topology_preview()
+        ):
+            self.preview(reset_camera=False)
+        elif self.has_topology_preview():
+            self.view.redraw()
+        if editing_corners:
+            self.block_selected()
+
+    def draw_topology_overlay(self):
+        if not self.has_topology_preview():
+            return
+        import numpy as np
+        import pyvista as pv
+
+        if self.view.pick_actor == "block-vertices" and len(self.preview_points):
+            markers = pv.PolyData(self.preview_points)
+            markers.cell_data["vertex_id"] = np.arange(markers.n_cells)
+            self.view.plotter.add_mesh(
+                markers,
+                name="block-vertices",
+                color="#28404e",
+                point_size=12,
+                render_points_as_spheres=True,
+                reset_camera=False,
+            )
+        self.draw_topology_selection()
+
+    def draw_topology_selection(self):
+        import pyvista as pv
+
+        plotter = self.view.plotter
+        plotter.remove_actor("selected-block", render=False)
+        plotter.remove_actor("selected-vertex-labels", render=False)
+        plotter.remove_actor("selected-vertices", render=False)
+        block = self.selected_block()
+        if block is not None and self.pages.currentIndex() == 0:
+            try:
+                indices = self.block_vertices(block)
+            except ValueError:
+                pass
+            else:
+                faces = [value for face in HEX_FACES for value in (4, *face)]
+                plotter.add_mesh(
+                    pv.PolyData(self.preview_points[indices], faces),
+                    name="selected-block",
+                    style="wireframe",
+                    color="#f39819",
+                    line_width=5,
+                    pickable=False,
+                    reset_camera=False,
+                    render=False,
+                )
+        if self.view.pick_actor != "block-vertices":
+            return
+        indices = [index.row() for index in self.vertices.selectionModel().selectedRows()]
+        if indices:
+            points = self.preview_points[indices]
+            plotter.add_mesh(
+                pv.PolyData(points),
+                name="selected-vertices",
+                color="#ffac32",
+                point_size=16,
+                render_points_as_spheres=True,
+                pickable=False,
+                reset_camera=False,
+                render=False,
+            )
+            plotter.add_point_labels(
+                points,
+                [str(index) for index in indices],
+                name="selected-vertex-labels",
+                show_points=False,
+                always_visible=True,
+                reset_camera=False,
+                render=False,
+            )
+
+    def pick_vertex(self, vertex):
+        self.vertices.selectRow(vertex)
+        self.vertices.scrollToItem(self.vertices.item(vertex, 0))
+        if self.pages.currentIndex() != 0 or not self.pick_corners.isChecked():
+            return
+        block = self.selected_block()
+        if block is None:
+            self.window.report_error("Select the block whose corner you want to change")
+            return
+        try:
+            indices = self.block_vertices(block)
+        except ValueError as error:
+            self.window.report_error(str(error))
+            return
+        indices[self.corner.currentIndex()] = vertex
+        self.blocks.item(block, 1).setText(" ".join(map(str, indices)))
 
     def store_fields(self):
         if self.state and self.field_patch:
@@ -343,6 +518,7 @@ class MeshEditor(QWidget):
             for row in range(self.vertices.rowCount())
         ]
         for row, block in enumerate(data["blocks"]):
+            block["vertices"] = self.block_vertices(row)
             block["cells"] = [int(self.text(self.blocks, row, col)) for col in (2, 3, 4)]
         for row, patch in enumerate(data["patches"]):
             patch.update(
@@ -377,11 +553,23 @@ class MeshEditor(QWidget):
     def save(self):
         try:
             data = self.collect()
+            info = self.window.info
+            if (
+                info
+                and not info.get("block_vertex_editing")
+                and any(
+                    edited["vertices"] != loaded["vertices"]
+                    for edited, loaded in zip(data["blocks"], self.state["blocks"])
+                )
+            ):
+                raise ValueError(
+                    "Reconnect after server jobs finish to update block vertex editing"
+                )
             self.window.request("save_mesh_settings", case=self.window.case, settings=data)
         except (ValueError, IndexError) as error:
             self.window.report_error(str(error))
 
-    def preview(self):
+    def preview(self, checked=False, *, reset_camera=True):
         if not self.state:
             return
         try:
@@ -390,6 +578,7 @@ class MeshEditor(QWidget):
 
             data = self.collect()
             pieces = pv.MultiBlock()
+            self.preview_points = np.asarray(data["vertices"]).reshape(-1, 3) * data["scale"]
             self.face_lookup = []
             faces, ids = [], []
             for index, patch in enumerate(data["patches"]):
@@ -400,16 +589,27 @@ class MeshEditor(QWidget):
                     ids.append(index)
                     self.face_lookup.append((index, face))
             if faces:
-                mesh = pv.PolyData(np.array(data["vertices"]) * np.array(data["scale"]), faces)
+                mesh = pv.PolyData(self.preview_points, faces)
                 mesh.cell_data["patch_index"] = np.array(ids)
+                mesh.cell_data["face_index"] = np.arange(mesh.n_cells)
                 mesh.cell_data["RegionId"] = np.full(mesh.n_cells, -1)
                 pieces["blockMesh boundary loops"] = mesh
+            elif data["blocks"]:
+                block_faces = [
+                    value
+                    for block in data["blocks"]
+                    for face in HEX_FACES
+                    for value in (4, *(block["vertices"][index] for index in face))
+                ]
+                pieces["blockMesh blocks"] = pv.PolyData(self.preview_points, block_faces)
+            elif self.preview_points.size:
+                pieces["blockMesh vertices"] = pv.PolyData(self.preview_points)
             if self.geometry is not None:
                 self.geometry.cell_data["patch_index"] = np.full(self.geometry.n_cells, -1)
                 pieces["Uploaded geometry"] = self.geometry
             if pieces.n_blocks:
                 self.view.pick = self.picked
-                self.view.load(pieces)
+                self.view.load(pieces, reset_camera=reset_camera)
                 self.view.style.setCurrentText("Surface with edges")
         except (ValueError, IndexError) as error:
             self.window.report_error(str(error))
@@ -422,19 +622,17 @@ class MeshEditor(QWidget):
         import pyvista as pv
 
         mesh = pv.wrap(mesh)
+        if "vertex_id" in mesh.cell_data:
+            self.pick_vertex(int(mesh.cell_data["vertex_id"][cell]))
+            return
         if "patch_index" not in mesh.cell_data:
             return
         patch = int(mesh.cell_data["patch_index"][cell])
         if patch >= 0:
             self.patches.selectRow(patch)
-            # Match the picked polygon to its original loop using its centroid.
-            import numpy as np
-
-            vertices = np.asarray(self.collect()["vertices"]) * self.state["scale"]
-            center = np.array(mesh.get_cell(cell).center)
-            self.selected_face = min(
-                self.face_lookup,
-                key=lambda item: np.linalg.norm(vertices[item[1]].mean(axis=0) - center),
+            indices = mesh.cell_data.get("face_index")
+            self.selected_face = (
+                self.face_lookup[int(indices[cell])] if indices is not None else None
             )
         else:
             self.regions.selectRow(int(mesh.cell_data["RegionId"][cell]))

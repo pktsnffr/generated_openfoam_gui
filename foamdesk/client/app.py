@@ -145,13 +145,19 @@ class Window(QMainWindow):
         self.saved_connection = QSettings(
             str(self.local_state / "connection.ini"), QSettings.Format.IniFormat
         )
+        self.view_preferences = QSettings(
+            str(self.local_state / "view.ini"), QSettings.Format.IniFormat
+        )
         self.tree_revision = None
         self.tree_pending = False
         self.tree_tick = 0
         self.preview_job_request = None
         self.mesh_export_job = None
         self.pending_geometry = None
+        self.mesh_settings_pending = False
         self.build_interface()
+        self.restore_view()
+        self.tabs.currentChanged.connect(self.load_active_mesh)
         self.timer = QTimer(self)
         self.timer.setInterval(1500)
         self.timer.timeout.connect(self.poll)
@@ -183,6 +189,7 @@ class Window(QMainWindow):
         self.tabs = QTabWidget()
         self.setCentralWidget(self.tabs)
         self.viewer = Viewport(self.report_error)
+        self.viewer.setObjectName("results")
         tools = QHBoxLayout()
         for title, callback in [
             ("Open local VTK / geometry", self.open_local),
@@ -197,6 +204,7 @@ class Window(QMainWindow):
         self.tabs.addTab(self.viewer, "3D view")
 
         parameter_page = QWidget()
+        parameter_page.setObjectName("parameters")
         parameters = QVBoxLayout(parameter_page)
         entry_row = QHBoxLayout()
         self.entry_key = QComboBox()
@@ -247,6 +255,7 @@ class Window(QMainWindow):
         import pyqtgraph as pg
 
         self.plot = pg.PlotWidget(background="w")
+        self.plot.setObjectName("residuals")
         self.plot.addLegend()
         self.plot.setLabel("bottom", "Solver iteration")
         self.plot.setLabel("left", "Initial residual")
@@ -254,12 +263,14 @@ class Window(QMainWindow):
         self.plot.showGrid(x=True, y=True, alpha=0.2)
         self.tabs.addTab(self.plot, "Live residuals")
         self.data_plot = pg.PlotWidget(background="w")
+        self.data_plot.setObjectName("sampled_data")
         self.data_plot.addLegend()
         self.data_plot.setLabel("bottom", "Simulation time")
         self.data_plot.showGrid(x=True, y=True, alpha=0.2)
         self.tabs.addTab(self.data_plot, "Sampled data")
 
         self.mesh_editor = MeshEditor(self)
+        self.mesh_editor.setObjectName("meshing")
         self.tabs.addTab(self.mesh_editor, "Meshing")
         self.build_server_console(toolbar)
 
@@ -271,11 +282,6 @@ class Window(QMainWindow):
         self.files.customContextMenuRequested.connect(self.case_menu)
         self.files.itemDoubleClicked.connect(self.open_result)
         self.dock("Case browser", self.files, Qt.DockWidgetArea.LeftDockWidgetArea)
-        workspaces = QListWidget()
-        workspaces.addItems(["Setup", "Mesh", "Run", "Monitor", "Results", "Export"])
-        workspaces.setMaximumHeight(180)
-        workspaces.currentTextChanged.connect(self.workspace_changed)
-        self.dock("Workspaces", workspaces, Qt.DockWidgetArea.LeftDockWidgetArea)
 
         job_panel = QWidget()
         jobs_layout = QVBoxLayout(job_panel)
@@ -354,6 +360,7 @@ class Window(QMainWindow):
 
     def build_server_console(self, toolbar):
         page = QWidget()
+        page.setObjectName("server_console")
         layout = QVBoxLayout(page)
         layout.addWidget(
             QLabel(
@@ -375,10 +382,26 @@ class Window(QMainWindow):
         layout.addLayout(row)
         index = self.tabs.addTab(page, "Server console")
         self.tabs.setTabVisible(index, False)
-        action = self.action(
-            toolbar, "Server console", lambda checked: self.tabs.setTabVisible(index, checked)
-        )
-        action.setCheckable(True)
+
+        def show_console(checked):
+            self.tabs.setTabVisible(index, checked)
+            if checked:
+                self.tabs.setCurrentIndex(index)
+
+        self.server_console_action = QAction("Server console", self)
+        self.server_console_action.setCheckable(True)
+        self.server_console_action.toggled.connect(show_console)
+        toolbar.addAction(self.server_console_action)
+
+    def restore_view(self):
+        name = self.view_preferences.value("active_view", "", type=str)
+        for index in range(self.tabs.count()):
+            if self.tabs.widget(index).objectName() == name:
+                if name == "server_console":
+                    self.server_console_action.setChecked(True)
+                else:
+                    self.tabs.setCurrentIndex(index)
+                break
 
     def send_server_command(self):
         command = self.server_command.text().strip()
@@ -475,6 +498,8 @@ class Window(QMainWindow):
         self.pending_jobs.clear()
         self.data_polling = False
         self.tree_pending = False
+        if message.startswith("mesh_settings:"):
+            self.mesh_settings_pending = False
         if message.startswith("tail_file:"):
             self.data_file = None
         if message.startswith("install:"):
@@ -491,6 +516,10 @@ class Window(QMainWindow):
             self.loading_path = params["path"]
             self.editor.setReadOnly(True)
             self.editor.document().setModified(False)
+        if action == "mesh_settings":
+            if self.mesh_settings_pending:
+                return
+            self.mesh_settings_pending = True
         if action == "entry" and params.get("value") is not None:
             self.editor.setReadOnly(True)
         self.remote.submit(action, **params)
@@ -549,6 +578,7 @@ class Window(QMainWindow):
         self.install_requested = False
         self.update_server_info(info)
         self.refresh()
+        self.load_active_mesh()
         foam = info["openfoam"]
         if requested or not foam.get("found") or foam.get("version") != foam.get("target"):
             QTimer.singleShot(0, self.offer_install)
@@ -569,6 +599,7 @@ class Window(QMainWindow):
 
     def on_disconnected(self):
         self.pending_jobs.clear()
+        self.mesh_settings_pending = False
         self.data_polling = False
         if self.info or self.statusBar().currentMessage().startswith("Connecting"):
             self.statusBar().showMessage("Disconnected · remote jobs continue running")
@@ -689,6 +720,7 @@ class Window(QMainWindow):
         self.tree_pending = False
         self.mesh_export_job = None
         self.pending_geometry = None
+        self.mesh_settings_pending = False
         self.mesh_editor.reset()
         self.viewer.close_renderer()
         self.plotter = None
@@ -712,6 +744,7 @@ class Window(QMainWindow):
         self.editor.clear()
         self.editor.setReadOnly(True)
         self.editor.document().setModified(False)
+        self.load_active_mesh()
 
     def refresh(self):
         self.request("cases")
@@ -883,19 +916,15 @@ class Window(QMainWindow):
             self.tabs.setCurrentIndex(3)
             self.statusBar().showMessage(f"Monitoring {path}")
 
-    def workspace_changed(self, name):
-        self.tabs.setCurrentIndex(
-            {"Setup": 1, "Mesh": 4, "Run": 2, "Monitor": 2, "Results": 0, "Export": 0}.get(name, 0)
-        )
-        operation = {
-            "Mesh": "blockMesh",
-            "Run": "solve",
-            "Results": "postprocess",
-            "Export": "export",
-        }.get(name)
-        if operation:
-            self.operation.setCurrentText(operation)
-        if name == "Mesh" and self.case and self.mesh_editor.state is None:
+    def load_active_mesh(self):
+        if (
+            self.tabs.currentWidget() is self.mesh_editor
+            and self.case
+            and self.info
+            and self.info.get("mesh_editor")
+            and self.mesh_editor.state is None
+            and not self.mesh_settings_pending
+        ):
             self.mesh_editor.reload()
 
     def selected_path(self):
@@ -1126,6 +1155,8 @@ class Window(QMainWindow):
         local_save = action == "case_zip" or (action == "download" and not request.get("view"))
         if request.get("case") and request["case"] != self.case and not local_save:
             return
+        if action == "mesh_settings":
+            self.mesh_settings_pending = False
         if action == "file_snapshot":
             self.tree_pending = False
             self.tree_revision = data["revision"]
@@ -1382,6 +1413,8 @@ class Window(QMainWindow):
             self.report_error(f"Unable to remove temporary files: {error}")
             event.ignore()
             return
+        self.view_preferences.setValue("active_view", self.tabs.currentWidget().objectName())
+        self.view_preferences.sync()
         event.accept()
 
 
