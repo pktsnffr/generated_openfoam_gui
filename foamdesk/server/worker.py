@@ -17,12 +17,13 @@ def main():
     record_path = Path(sys.argv[1])
     record = json.loads(record_path.read_text())
     process = None
+    cancel_file = record_path.with_suffix(".cancel")
+    temporary_export = Path(record["cwd"]) / f".foamdesk-export-{record['id']}.zip"
     try:
         with Path(record["log"]).open("ab", buffering=0) as log:
             started_ns = time.time_ns()
             cancelled = False
             code = 0
-            cancel_file = record_path.with_suffix(".cancel")
             for arguments in [*record.get("before", []), record["arguments"]]:
                 if cancel_file.exists():
                     cancelled = True
@@ -52,7 +53,6 @@ def main():
                     break
             if code == 0 and not cancelled and record["operation"] == "export":
                 root = Path(record["cwd"])
-                temporary_export = root / f".foamdesk-export-{record['id']}.zip"
                 with zipfile.ZipFile(temporary_export, "w", zipfile.ZIP_DEFLATED) as archive:
                     for file in sorted((root / "VTK").rglob("*")):
                         if (
@@ -74,7 +74,12 @@ def main():
         with Path(record["log"]).open("a") as log:
             log.write(f"\nFoamDesk supervisor failed: {error}\n")
         record.update(status="failed", error=str(error), finished=time.time())
-    atomic_json(record_path, record)
+    finally:
+        try:
+            atomic_json(record_path, record)
+        finally:
+            cancel_file.unlink(missing_ok=True)
+            temporary_export.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

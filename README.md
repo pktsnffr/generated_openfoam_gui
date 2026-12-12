@@ -47,8 +47,10 @@ and passphrases again when required.
 The client uploads a content-versioned agent, prepares its isolated Python
 environment, and installs pinned PyZMQ from the remote package network. Debian
 and Ubuntu machines missing Python's venv support can request sudo authentication
-through the desktop. An existing healthy agent is reused. A changed payload can
-replace the agent while detached simulation supervisors continue running.
+through the desktop. The client automatically updates an older managed agent
+when its job queue is idle. If work is queued or running, the client connects
+to the current agent and reports the deferred update. Reconnect after the jobs
+finish to apply it. The connection status displays the agent version.
 
 If OpenFOAM is absent or differs from the target release, the desktop offers to
 install Foundation 14. The server installer determines the installation method.
@@ -118,7 +120,11 @@ entry automatically.
    view VTK export** transfers the compressed export and opens it locally.
 
 For a parallel case, FoamDesk creates a `scotch` decomposition dictionary when
-needed and uses the CPU setting for `numberOfSubdomains`. Starting a parallel
+needed and uses the CPU setting for `numberOfSubdomains`. For `simple` and
+`hierarchical` decomposition, it also refactors `n` to match the CPU count and
+keeps the configured split axes. For example, four divisions `(1 4 1)` on the y
+axis become `(1 24 1)` at 24 CPUs. A previous dictionary remains in its backup.
+Starting a parallel
 job on an undecomposed mesh runs `decomposePar` first. Existing partitions are
 reused when they match. If the CPU count changes, reconstruct any results you
 want to keep before explicitly running `decompose` to replace the processor
@@ -136,6 +142,13 @@ from the first column, and scalar or vector components are plotted from the
 remaining columns. Double-click a supported geometry or VTK file to view it.
 The viewer fetches the relative files referenced by a VTK collection. Use
 **Download selected file** to save the selected file directly.
+
+**Zip Download** saves the full selected case on this computer. The archive
+contains the case folders, dictionaries, geometry, meshes, saved time steps,
+processor results, and case outputs. Start the download when the case is idle.
+The agent streams the ZIP directly over SSH. If the case uses a link to a file
+outside the case directory, copy that dependency into the case first and update
+the link. Internal relative links are recorded as ZIP symlink entries.
 
 ## Parameter editing
 
@@ -179,12 +192,19 @@ export selects the latest time and boundary surfaces, and exports are compressed
 Remote job IDs, exit states and logs survive disconnects and agent replacement.
 Launch requests carry retry identifiers to prevent duplicate jobs.
 
-The local cache is stored in Qt's application data directory. Server registration,
-scheduled cluster jobs and remote VTK rendering are future extensions. The current
-prototype operates directly on the SSH host and supports one active operation
-per case. Linux serial and two-CPU OpenFOAM 14 operation and Qt/VTK rendering
-have been exercised in this workspace. Installers and cross-platform packaging
-require further validation on the deployment targets.
+**Save case file to server** displays the saved remote path and records backups
+on the server. Explicit downloads display their local destination. Viewer data
+uses a temporary local directory. On close, the client cancels pending transfers,
+releases its connection, and clears preview data and partial downloads. Finished
+downloads, the connection profile, and trusted host keys persist locally. Case
+data, job logs, and detached jobs persist on the server. Server coordination
+files remain available for future connections, with their locks released when
+the owning operation exits.
+
+Server registration, scheduled cluster jobs and remote VTK rendering are future
+extensions. The prototype operates directly on the SSH host and supports one
+active operation per case. Installers and cross-platform packaging require
+further validation on the deployment targets.
 
 ## Validation
 

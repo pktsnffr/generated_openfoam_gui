@@ -3,10 +3,12 @@
 import os
 import re
 import shlex
+import shutil
 import sys
 import uuid
 import zipfile
 from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 
 os.environ.setdefault("QT_API", "pyside6")
 
@@ -130,6 +132,8 @@ class Window(QMainWindow):
         self.server_identity = None
         self.install_requested = False
         self.install_in_progress = False
+        self.closing = False
+        self.preview_cache = TemporaryDirectory(prefix="foamdesk-preview-")
         self.local_state = Path(
             QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
         )
@@ -230,7 +234,10 @@ class Window(QMainWindow):
         self.validate.setChecked(True)
         save_row.addWidget(self.validate)
         save_row.addStretch()
-        save = QPushButton("Save to server")
+        save = QPushButton("Save case file to server")
+        save.setToolTip(
+            "Updates the selected server file and keeps its previous contents in a backup"
+        )
         save.clicked.connect(self.save_file)
         save_row.addWidget(save)
         parameters.addLayout(save_row)
@@ -301,6 +308,7 @@ class Window(QMainWindow):
             ("Write and stop solver", self.graceful_stop),
             ("Cancel selected job", self.cancel_job),
             ("Download selected file", self.download_file),
+            ("Zip Download", self.download_case_zip),
             ("Download and view VTK export", self.download_export),
             ("Monitor selected data file", self.monitor_data_file),
         ]:
@@ -338,6 +346,10 @@ class Window(QMainWindow):
         self.console.moveCursor(self.console.textCursor().MoveOperation.End)
         self.console.insertPlainText(text)
         self.console.ensureCursorVisible()
+
+    def saved(self, message):
+        self.log(f"\n{message}\n")
+        self.statusBar().showMessage(message, 15000)
 
     def report_error(self, message):
         self.pending_jobs.clear()
@@ -424,7 +436,10 @@ class Window(QMainWindow):
         self.info = info
         foam = info["openfoam"]
         description = f"OpenFOAM {foam.get('version')}" if foam.get("found") else "OpenFOAM missing"
-        self.statusBar().showMessage(f"Connected · {description} · {info['workspace']}")
+        version = info.get("agent_version", "0.1.0")
+        self.statusBar().showMessage(
+            f"Connected · {description} · Agent {version} · {info['workspace']}"
+        )
 
     def disconnect_server(self):
         if self.remote:
@@ -573,7 +588,7 @@ class Window(QMainWindow):
     def show_file(self, data, path):
         self.current_file = path
         self.file_revision = data["revision"]
-        self.file_label.setText(f"{self.case} / {path}")
+        self.file_label.setText(f"Server case file · {self.case}/{path}")
         self.editor.setPlainText(data["text"])
         self.editor.setReadOnly(False)
         self.editor.document().setModified(False)
@@ -599,7 +614,7 @@ class Window(QMainWindow):
         if accepted and path:
             self.current_file = path
             self.file_revision = None
-            self.file_label.setText(f"{self.case} / {path}")
+            self.file_label.setText(f"New server case file · {self.case}/{path}")
             self.editor.clear()
             self.editor.setReadOnly(False)
             self.editor.document().setModified(True)
@@ -753,12 +768,45 @@ class Window(QMainWindow):
             if local:
                 self.request("download", case=self.case, path=path, local=local)
 
+    def download_case_zip(self):
+        if not self.case:
+            self.report_error("Select a case to download")
+            return
+        if not self.info or not self.info.get("case_zip"):
+            self.report_error("Connect to an updated server agent to download a case ZIP")
+            return
+        local, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save the full OpenFOAM case on this computer",
+            f"{self.case}.zip",
+            "ZIP archive (*.zip)",
+        )
+        if local:
+            if Path(local).suffix.lower() != ".zip":
+                local += ".zip"
+                if (
+                    Path(local).exists()
+                    and QMessageBox.question(
+                        self,
+                        "Replace saved case ZIP",
+                        f"Replace the existing file {local}?",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.No,
+                    )
+                    != QMessageBox.StandardButton.Yes
+                ):
+                    return
+            self.saved(
+                f"Preparing {self.case} dictionaries, geometry, mesh and results for {local}"
+            )
+            self.request("case_zip", case=self.case, local=local)
+
     def view_remote(self):
         path = self.selected_path()
         if not path or not self.can_view(path):
             self.report_error("Select a geometry or VTK file in the case browser")
             return
-        directory = self.local_state / "cache" / str(uuid.uuid4())
+        directory = Path(self.preview_cache.name) / str(uuid.uuid4())
         directory.mkdir(parents=True)
         self.request(
             "download",
@@ -792,7 +840,7 @@ class Window(QMainWindow):
 
     def download_export(self):
         if self.case:
-            directory = self.local_state / "cache" / str(uuid.uuid4())
+            directory = Path(self.preview_cache.name) / str(uuid.uuid4())
             directory.mkdir(parents=True)
             self.request(
                 "download",
@@ -833,7 +881,11 @@ class Window(QMainWindow):
             self.color_changed("Solid color")
             self.plotter.reset_camera()
             self.tabs.setCurrentIndex(0)
-            self.statusBar().showMessage(str(path))
+            paths = [path] if isinstance(path, str) else path
+            if all(Path(name).is_relative_to(self.preview_cache.name) for name in paths):
+                self.statusBar().showMessage("Remote preview · local copy cleared on close")
+            else:
+                self.statusBar().showMessage(str(path))
         except Exception as error:
             self.report_error(f"Visualization failed: {error}")
 
@@ -927,7 +979,8 @@ class Window(QMainWindow):
 
     def on_result(self, action, envelope):
         request, data = envelope["request"], envelope["data"]
-        if request.get("case") and request["case"] != self.case:
+        local_save = action == "case_zip" or (action == "download" and not request.get("view"))
+        if request.get("case") and request["case"] != self.case and not local_save:
             return
         if action in {"install", "configure"}:
             self.install_in_progress = False
@@ -961,6 +1014,13 @@ class Window(QMainWindow):
             if request["path"] == self.loading_path and not self.editor.document().isModified():
                 self.show_file(data, request["path"])
         elif action == "save_file":
+            location = f"{self.info['workspace']}/{self.case}/{request['path']}"
+            backup = (
+                " (previous version saved as .foamdesk-backup)"
+                if request["expected_revision"] is not None
+                else ""
+            )
+            self.saved(f"Saved server case file {location}{backup}")
             if request["path"] == self.current_file:
                 self.file_revision = data["revision"]
                 if self.editor.toPlainText() == request["text"]:
@@ -970,6 +1030,9 @@ class Window(QMainWindow):
                 self.entry_value.setText(data["value"])
             elif request["path"] == self.current_file:
                 self.show_file(data, request["path"])
+                self.saved(
+                    f"Updated {request['key']} in server case file {self.info['workspace']}/{self.case}/{request['path']}"
+                )
         elif action == "start_job":
             self.workflow_job = data["id"]
             self.watch_job(data["id"], data["operation"])
@@ -1034,11 +1097,14 @@ class Window(QMainWindow):
                     self.data_plot, self.data_curves, self.data_monitor.feed(data["text"])
                 )
         elif action == "upload":
+            self.saved(
+                f"Saved geometry on server at {self.info['workspace']}/{self.case}/{request['path']}"
+            )
             self.refresh()
         elif action == "download":
             path = Path(data)
             if not request.get("view"):
-                self.log(f"\nDownloaded {path}\n")
+                self.saved(f"Saved {request['path']} on this computer at {path}")
             elif path.suffix == ".zip":
                 try:
                     with zipfile.ZipFile(path) as archive:
@@ -1066,25 +1132,46 @@ class Window(QMainWindow):
             elif path.suffix.lower() in VISUAL_TYPES:
                 self.render(str(path))
         elif action == "install_log":
-            self.log(f"\nInstallation log saved to {data}\n")
+            self.saved(f"Saved server installation log on this computer at {data}")
+        elif action == "case_zip":
+            self.saved(f"Saved full case {request['case']} on this computer at {data}")
         elif action == "graceful_stop":
             self.log(
                 "\nRequested stopAt writeNow. The solver must support runtime dictionary rereading.\n"
             )
 
     def closeEvent(self, event):
-        if not self.may_discard():
+        if not self.closing and not self.may_discard():
             event.ignore()
             return
         if self.remote and self.remote.isRunning():
-            self.remote.answer(None)
-            self.remote.stop()
-            if not self.remote.wait(5000):
-                self.report_error("Waiting for SSH shutdown. Close the window again shortly.")
-                event.ignore()
-                return
+            if not self.closing:
+                self.closing = True
+                self.timer.stop()
+                self.setEnabled(False)
+                self.statusBar().showMessage("Closing connection and cleaning up temporary files…")
+                self.remote.finished.connect(self.close, Qt.ConnectionType.QueuedConnection)
+                self.remote.stop()
+                if not self.remote.isRunning():
+                    QTimer.singleShot(0, self.close)
+            event.ignore()
+            return
+        self.timer.stop()
         if self.plotter:
             self.plotter.close()
+            self.plotter = None
+            self.dataset = None
+        self.saved_connection.sync()
+        try:
+            self.preview_cache.cleanup()
+            legacy_cache = self.local_state / "cache"
+            if legacy_cache.is_dir() and not legacy_cache.is_symlink():
+                shutil.rmtree(legacy_cache)
+        except OSError as error:
+            self.setEnabled(True)
+            self.report_error(f"Unable to remove temporary files: {error}")
+            event.ignore()
+            return
         event.accept()
 
 

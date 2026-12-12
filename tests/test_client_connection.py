@@ -1,4 +1,5 @@
 import warnings
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -28,6 +29,27 @@ def test_windows_worker_filters_only_the_tornado_bridge_notice(tmp_path, monkeyp
         remote.run()
 
     assert [str(item.message) for item in captured] == ["A different transport warning"]
+
+
+def test_close_clears_temporary_previews_and_preserves_downloads(tmp_path, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setattr(QStandardPaths, "writableLocation", lambda _: str(tmp_path))
+    app = QApplication.instance() or QApplication([])
+    window = Window()
+    preview = Path(window.preview_cache.name)
+    (preview / "render.vtk").write_text("temporary preview")
+    legacy = tmp_path / "cache"
+    legacy.mkdir()
+    (legacy / "old-preview").touch()
+    saved = tmp_path / "saved-case.zip"
+    saved.write_bytes(b"explicitly saved")
+    window.saved_connection.setValue("host", "cluster")
+    assert window.close()
+    assert not preview.exists()
+    assert not legacy.exists()
+    assert saved.read_bytes() == b"explicitly saved"
+    assert window.saved_connection.value("host") == "cluster"
+    app.processEvents()
 
 
 def test_install_connects_first_and_successful_connection_restores_profile(tmp_path, monkeypatch):

@@ -8,6 +8,7 @@ import argparse
 import fcntl
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -102,16 +103,24 @@ def forward_output(data):
 
 
 def tee_process(arguments, log):
-    process = subprocess.Popen(arguments, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    # Read small blocks to forward sudo prompts even when they have no trailing newline.
-    while True:
-        data = os.read(process.stdout.fileno(), 4096)
-        if not data:
-            break
-        log.write(data)
-        log.flush()
-        forward_output(data)
-    status = process.wait()
+    with subprocess.Popen(
+        arguments, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True
+    ) as process:
+        try:
+            # Read small blocks to forward sudo prompts without waiting for a newline.
+            while data := os.read(process.stdout.fileno(), 4096):
+                log.write(data)
+                log.flush()
+                forward_output(data)
+            status = process.wait()
+        except KeyboardInterrupt:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+            raise
     if status:
         raise RuntimeError(f"Installation command exited with status {status}")
 
@@ -156,8 +165,13 @@ def install(state_dir):
                 )
                 log.write(message)
                 forward_output(message)
-            except Exception as error:
-                message = f"\nINSTALLATION FAILED: {error}\n".encode()
+            except (Exception, KeyboardInterrupt) as error:
+                failure = (
+                    "INSTALLATION CANCELLED"
+                    if isinstance(error, KeyboardInterrupt)
+                    else f"INSTALLATION FAILED: {error}"
+                )
+                message = f"\n{failure}\n".encode()
                 log.write(message)
                 forward_output(message)
                 raise
@@ -168,12 +182,19 @@ def main():
     parser.add_argument("--state", type=Path, required=True)
     parser.add_argument("--yes", action="store_true")
     args = parser.parse_args()
+
+    def stop(signum, frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, stop)
     if not args.yes:
         answer = input(f"Install Foundation OpenFOAM {TARGET_RELEASE}? [y/N] ")
         if answer.lower() != "y":
             return
     try:
         install(args.state.expanduser())
+    except KeyboardInterrupt:
+        parser.exit(130, "OpenFOAM installation cancelled.\n")
     except Exception as error:
         print(str(error), file=sys.stderr)
         raise SystemExit(1) from None

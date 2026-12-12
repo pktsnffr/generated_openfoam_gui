@@ -11,6 +11,7 @@ from pathlib import Path
 TARGET_RELEASE = "14"
 PROTOCOL_VERSION = 1
 AUTH_PROMPT = "FOAMDESK_SUDO_PASSWORD_REQUIRED"
+ACTIVE_JOBS = {"queued", "running"}
 
 
 def atomic_json(path, value):

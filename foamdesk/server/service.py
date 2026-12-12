@@ -1,7 +1,9 @@
 """Case and job operations behind the authenticated ZMQ boundary."""
 
+import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -10,10 +12,14 @@ import sys
 import tempfile
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
+
+from foamdesk import __version__
 
 from .installer import installation_plan
 from .runtime import (
+    ACTIVE_JOBS,
     PROTOCOL_VERSION,
     atomic_json,
     atomic_write,
@@ -25,7 +31,6 @@ from .runtime import (
 MAX_EDIT_BYTES = 2 * 1024 * 1024
 TUTORIAL = "incompressibleFluid/pitzDailySteady"
 GEOMETRY_FOLDERS = ("constant/geometry", "constant/triSurface")
-ACTIVE_JOBS = {"queued", "running"}
 OPERATIONS = {
     "blockMesh": ["blockMesh"],
     "snappyHexMesh": ["snappyHexMesh", "-overwrite"],
@@ -41,6 +46,24 @@ OPERATIONS = {
 
 def revision(content):
     return hashlib.sha256(content).hexdigest()
+
+
+def geometric_divisions(count, previous):
+    if math.prod(previous) == count:
+        return previous
+    axes = [i for i, divisions in enumerate(previous) if divisions > 1] or [0]
+    scale = math.log(count / math.prod(previous)) / len(axes)
+    grids = (
+        (x, y, count // x // y)
+        for x in range(1, count + 1)
+        if count % x == 0
+        for y in range(1, count // x + 1)
+        if (count // x) % y == 0
+    )
+    return min(
+        (grid for grid in grids if all(grid[i] == 1 for i in range(3) if i not in axes)),
+        key=lambda grid: sum((math.log(grid[i] / previous[i]) - scale) ** 2 for i in axes),
+    )
 
 
 def validate_delimiters(text):
@@ -111,7 +134,28 @@ class Service:
         }
         if method not in methods:
             raise ValueError(f"Unknown method {method}")
+        if (
+            method in {"start_job", "save_file", "graceful_stop"}
+            or (method == "entry" and params.get("value") is not None)
+            or (method == "transfer_path" and params.get("upload"))
+        ):
+            with self.case_lock(params["case"]):
+                return methods[method](**params)
         return methods[method](**params)
+
+    @contextmanager
+    def case_lock(self, case):
+        descriptor = os.open(self.case_path(case), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ValueError(
+                    "This case is busy preparing a ZIP download. Try again when it finishes."
+                ) from None
+            yield
+        finally:
+            os.close(descriptor)
 
     def hello(self):
         # Installer configuration can change while the agent remains running.
@@ -125,6 +169,8 @@ class Service:
         return {
             "protocol": PROTOCOL_VERSION,
             "build": Path(__file__).resolve().parents[2].name,
+            "agent_version": __version__,
+            "case_zip": True,
             "openfoam": foam,
             "installation": installation_plan(),
             "workspace": str(self.cases),
@@ -217,14 +263,30 @@ class Service:
         path = self.file_path(case, relative)
         if path.exists():
             current = self.read_file(case, relative)
-            try:
-                count = self.entry(case, relative, "numberOfSubdomains")["value"]
-            except ValueError:
-                count = None  # Some dictionaries supply the count through an include.
-            if count != str(processes):
-                self.entry(
-                    case, relative, "numberOfSubdomains", str(processes), current["revision"]
+
+            def value(key):
+                try:
+                    return self.entry(case, relative, key)["value"]
+                except ValueError:
+                    return None
+
+            updates = []
+            if value("numberOfSubdomains") != str(processes):
+                updates.append(f"numberOfSubdomains={processes}")
+            method = value("decomposer") or value("method")
+            if method in {"simple", "hierarchical"}:
+                key = f"{method}/n" if value(method) is not None else f"{method}Coeffs/n"
+                divisions = re.fullmatch(
+                    r"\(\s*([1-9]\d*)\s+([1-9]\d*)\s+([1-9]\d*)\s*\)", value(key) or ""
                 )
+                if not divisions:
+                    raise ValueError(f"Set {key} to three positive integers in {relative}")
+                previous = tuple(map(int, divisions.groups()))
+                grid = geometric_divisions(processes, previous)
+                if grid != previous:
+                    updates.append(f"{key}=({' '.join(map(str, grid))})")
+            if updates:
+                self.write_dictionary(case, relative, current, ["-set", ", ".join(updates)])
         else:
             self.save_file(
                 case,
@@ -283,19 +345,25 @@ class Service:
                 "Provide a dictionary entry, for example endTime or SIMPLE/nNonOrthogonalCorrectors"
             )
         file = self.file_path(case, path)
-        arguments = ["foamDictionary", str(file), "-entry", key]
         if value is None:
-            return {"value": run_foam(self.bashrc, [*arguments, "-value"]).strip()}
+            return {
+                "value": run_foam(
+                    self.bashrc, ["foamDictionary", str(file), "-entry", key, "-value"]
+                ).strip()
+            }
         old = self.read_file(case, path)
         if old["revision"] != expected_revision:
             raise ValueError("File changed. Reload before setting an entry.")
+        return self.write_dictionary(case, path, old, ["-entry", key, "-set", value])
+
+    def write_dictionary(self, case, path, old, options):
+        file = self.file_path(case, path)
         with tempfile.TemporaryDirectory(prefix=".foamdesk-", dir=file.parent) as directory:
             # foamDictionary writes the basename into FoamFile.object.
             temporary = Path(directory) / file.name
             temporary.write_text(old["text"])
-            arguments[1] = str(temporary)
-            run_foam(self.bashrc, [*arguments, "-set", value])
-            return self.save_file(case, path, temporary.read_text(), expected_revision)
+            run_foam(self.bashrc, ["foamDictionary", str(temporary), *options])
+            return self.save_file(case, path, temporary.read_text(), old["revision"])
 
     def job_record(self, job):
         return self.jobs / (str(uuid.UUID(job)) + ".json")
@@ -318,6 +386,8 @@ class Service:
             elif record["status"] == "queued" and time.time() - record["created"] > 30:
                 record.update(status="interrupted", error="Job supervisor failed to initialize")
                 atomic_json(self.job_record(record["id"]), record)
+            if record["status"] not in ACTIVE_JOBS:
+                self.job_record(record["id"]).with_suffix(".cancel").unlink(missing_ok=True)
         return [record for record in records if case is None or record["case"] == case]
 
     def start_job(
@@ -452,7 +522,13 @@ class Service:
 
     def cancel(self, job):
         record = self.job_record(job)
-        record.with_suffix(".cancel").touch()
+        if json.loads(record.read_text())["status"] not in ACTIVE_JOBS:
+            return {"requested": False}
+        marker = record.with_suffix(".cancel")
+        marker.touch()
+        if json.loads(record.read_text())["status"] not in ACTIVE_JOBS:
+            marker.unlink(missing_ok=True)
+            return {"requested": False}
         return {"requested": True}
 
     def tail_file(self, case, path, offset=0):
