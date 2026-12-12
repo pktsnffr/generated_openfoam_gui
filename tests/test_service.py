@@ -53,6 +53,29 @@ def test_case_paths_and_symlinks_cannot_escape(service, tmp_path):
         service.case_path("../outside")
 
 
+def test_file_snapshot_tracks_structure_and_preserves_file_details(service, tmp_path):
+    root = service.case_path("example")
+    file = root / "system/controlDict"
+    (root / "internal").symlink_to(file)
+    (root / "external").symlink_to(tmp_path)
+    (root / "outside-file").symlink_to(__file__)
+    (root / ".foamdesk-backups").mkdir()
+    first = service.file_snapshot("example")
+    assert first["entries"] == [
+        {"path": "system", "directory": True},
+        {"path": "internal", "size": file.stat().st_size},
+        {"path": "system/controlDict", "size": file.stat().st_size},
+    ]
+    file.write_text("endTime 1000;\n")
+    assert service.file_snapshot("example", first["revision"])["entries"] is None
+    assert service.files("example")[-1]["size"] == file.stat().st_size
+    (root / "internal").unlink()
+    assert service.file_snapshot("example", first["revision"])["entries"] == [
+        first["entries"][0],
+        {"path": "system/controlDict", "size": file.stat().st_size},
+    ]
+
+
 def test_duplicate_job_request_returns_existing_job(service):
     identifier = str(uuid.uuid4())
     expected = {"id": identifier, "status": "completed"}

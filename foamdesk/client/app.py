@@ -983,7 +983,7 @@ class Window(QMainWindow):
                 normalized = directory / (re.sub(r"\W", "_", Path(local).stem) + ".stl")
                 write_geometry(normalized, mesh, names)
                 remote = f"{self.geometry_folder()}/{normalized.name}"
-                self.pending_geometry = (str(normalized), remote)
+                self.pending_geometry = (str(normalized), remote, (mesh, names))
                 self.request(
                     "upload", case=self.case, path=remote, local=str(normalized), regions=names
                 )
@@ -1022,17 +1022,7 @@ class Window(QMainWindow):
             view = self.mesh_editor.view if target == "mesh" else self.viewer
             if target == "mesh":
                 view.pick = None
-            view.load(path)
-            if target == "mesh":
-                volume = next(
-                    (
-                        i + 1
-                        for i, mesh in enumerate(view.datasets.values())
-                        if mesh.GetDataObjectType() == 4
-                    ),
-                    0,
-                )
-                view.surface.setCurrentIndex(volume)
+            view.load(path, prefer_volume=target == "mesh")
             self.plotter = self.viewer.plotter
             self.tabs.setCurrentIndex(4 if target == "mesh" else 0)
             self.statusBar().showMessage(
@@ -1123,6 +1113,14 @@ class Window(QMainWindow):
         if operation in stages[:-1]:
             self.operation.setCurrentText(stages[stages.index(operation) + 1])
 
+    def show_mesh_settings(self, settings):
+        geometry = self.pending_geometry
+        self.pending_geometry = None
+        self.mesh_editor.load(settings, preview=geometry is None)
+        if geometry:
+            self.mesh_editor.load_geometry(*geometry)
+            self.tabs.setCurrentIndex(4)
+
     def on_result(self, action, envelope):
         request, data = envelope["request"], envelope["data"]
         local_save = action == "case_zip" or (action == "download" and not request.get("view"))
@@ -1143,11 +1141,7 @@ class Window(QMainWindow):
                 )
             self.operations.scrollToBottom()
         elif action in {"mesh_settings", "save_mesh_settings"}:
-            self.mesh_editor.load(data)
-            if self.pending_geometry:
-                self.mesh_editor.load_geometry(*self.pending_geometry)
-                self.pending_geometry = None
-                self.tabs.setCurrentIndex(4)
+            self.show_mesh_settings(data)
             if action == "save_mesh_settings":
                 self.saved(
                     "Saved blockMesh/snappyHexMesh dictionaries and initial-field boundary conditions on the server"
@@ -1304,7 +1298,9 @@ class Window(QMainWindow):
                 f"Saved geometry on server at {self.info['workspace']}/{self.case}/{request['path']}"
             )
             self.refresh()
-            if request.get("regions") is not None:
+            if "mesh_settings" in envelope:
+                self.show_mesh_settings(envelope["mesh_settings"])
+            elif request.get("regions") is not None:
                 self.request("mesh_settings", case=self.case)
         elif action == "download":
             path = Path(data)

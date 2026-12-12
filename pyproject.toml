@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "foamdesk"
-version = "0.3.0"
+version = "0.3.1"
 description = "Desktop workbench and SSH-deployed agent for OpenFOAM"
 requires-python = ">=3.10"
 dependencies = [

@@ -4,7 +4,7 @@ import copy
 import uuid
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSignalBlocker, Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -35,19 +35,19 @@ def table(headers):
 
 
 def populate(widget, rows):
-    widget.blockSignals(True)
-    widget.setRowCount(len(rows))
-    for row, values in enumerate(rows):
-        for column, value in enumerate(values):
-            widget.setItem(row, column, QTableWidgetItem(str(value)))
-    widget.blockSignals(False)
+    with QSignalBlocker(widget):
+        widget.setRowCount(len(rows))
+        for row, values in enumerate(rows):
+            for column, value in enumerate(values):
+                widget.setItem(row, column, QTableWidgetItem(str(value)))
 
 
 def readonly(widget, columns):
-    for row in range(widget.rowCount()):
-        for column in columns:
-            item = widget.item(row, column)
-            item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+    with QSignalBlocker(widget):
+        for row in range(widget.rowCount()):
+            for column in columns:
+                item = widget.item(row, column)
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
 
 
 class MeshEditor(QWidget):
@@ -216,7 +216,7 @@ class MeshEditor(QWidget):
         if self.window.case and self.window.may_discard_mesh():
             self.window.request("mesh_settings", case=self.window.case)
 
-    def load(self, data):
+    def load(self, data, *, preview=True):
         self.patches.blockSignals(True)
         self.regions.blockSignals(True)
         self.state = copy.deepcopy(data)
@@ -271,7 +271,8 @@ class MeshEditor(QWidget):
         self.status.setText(
             "Loaded server mesh dictionaries and initial-field boundary conditions. Pick a face or region to edit it."
         )
-        self.preview()
+        if preview:
+            self.preview()
 
     def text(self, widget, row, column):
         return widget.item(row, column).text().strip()
@@ -427,16 +428,13 @@ class MeshEditor(QWidget):
         if patch >= 0:
             self.patches.selectRow(patch)
             # Match the picked polygon to its original loop using its centroid.
-            vertices = self.collect()["vertices"]
-            scale = self.state["scale"]
             import numpy as np
 
+            vertices = np.asarray(self.collect()["vertices"]) * self.state["scale"]
             center = np.array(mesh.get_cell(cell).center)
             self.selected_face = min(
                 self.face_lookup,
-                key=lambda item: np.linalg.norm(
-                    np.mean(np.array(vertices)[item[1]] * scale, axis=0) - center
-                ),
+                key=lambda item: np.linalg.norm(vertices[item[1]].mean(axis=0) - center),
             )
         else:
             self.regions.selectRow(int(mesh.cell_data["RegionId"][cell]))
@@ -444,8 +442,9 @@ class MeshEditor(QWidget):
     def highlight(self, array, value):
         if self.view.plotter and self.view.datasets:
             self.view.plotter.remove_actor("selection")
-            mesh = self.view.combined
-            if array in mesh.cell_data:
+            dataset = "blockMesh boundary loops" if array == "patch_index" else "Uploaded geometry"
+            mesh = self.view.datasets.get(dataset)
+            if mesh is not None and array in mesh.cell_data:
                 self.view.plotter.add_mesh(
                     mesh.extract_cells(mesh.cell_data[array] == value),
                     color="#ffac32",
@@ -477,9 +476,9 @@ class MeshEditor(QWidget):
         else:
             self.window.report_error("Select a geometry file in the case tree")
 
-    def load_geometry(self, path, remote_path):
+    def load_geometry(self, path, remote_path, geometry=None):
         try:
-            self.geometry, self.region_names = read_geometry(path)
+            self.geometry, self.region_names = read_geometry(path) if geometry is None else geometry
             self.geometry_path = remote_path
             surface = (
                 next((s for s in self.state["surfaces"] if s["file"] == remote_path), {})
@@ -537,11 +536,8 @@ class MeshEditor(QWidget):
             for row in range(self.regions.rowCount())
         ]
         rows.append((name, name, "wall"))
-        active = np.unique(self.geometry.cell_data["RegionId"])
-        lookup = {old: index for index, old in enumerate(active)}
-        self.geometry.cell_data["RegionId"] = np.array(
-            [lookup[int(old)] for old in self.geometry.cell_data["RegionId"]]
-        )
+        active, remapped = np.unique(self.geometry.cell_data["RegionId"], return_inverse=True)
+        self.geometry.cell_data["RegionId"] = remapped
         self.region_names = [self.region_names[index] for index in active]
         populate(self.regions, [rows[index] for index in active])
         self.view.pick = self.picked

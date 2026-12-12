@@ -18,6 +18,7 @@ class Viewport(QWidget):
         self.error = error
         self.plotter = None
         self.datasets = {}
+        self._combined = None
         self.pick = None
         self.layout = QVBoxLayout(self)
         row = QHBoxLayout()
@@ -75,60 +76,76 @@ class Viewport(QWidget):
     def cell_sizes(self):
         if not self.datasets:
             return
-        import pyvista as pv
-
         for name, mesh in self.datasets.items():
             self.datasets[name] = mesh.compute_cell_sizes(length=False, area=True, volume=True)
-        self.combined = pv.MultiBlock(list(self.datasets.values())).combine()
-        self.surface_changed()
-        self.field.setCurrentText("Volume")
+        self._combined = None
+        self.surface_changed(field="Volume")
 
-    def load(self, source):
+    def load(self, source, *, prefer_volume=False):
         import pyvista as pv
 
         data = pv.read(source) if isinstance(source, (str, list)) else source
-        self.datasets = {}
+        datasets = {}
 
         def visit(item, prefix=""):
             if isinstance(item, pv.MultiBlock):
                 for index in range(item.n_blocks):
                     visit(item[index], f"{prefix}/{item.get_block_name(index) or index}".strip("/"))
             elif item is not None and item.n_cells:
-                self.datasets[prefix or "Geometry"] = item
+                datasets[prefix or "Geometry"] = item
 
         visit(data)
-        if not self.datasets:
+        if not datasets:
             raise ValueError("This dataset contains no cells")
-        self.combined = pv.MultiBlock(list(self.datasets.values())).combine()
+        self.datasets = datasets
+        self._combined = None
         self.surface.blockSignals(True)
         self.surface.clear()
         self.surface.addItem("All surfaces / volume", None)
-        for name in self.datasets:
+        selected = 0
+        for index, (name, mesh) in enumerate(self.datasets.items(), 1):
             self.surface.addItem(name, name)
+            if prefer_volume and not selected and isinstance(mesh, pv.UnstructuredGrid):
+                selected = index
+        self.surface.setCurrentIndex(selected)
         self.surface.blockSignals(False)
         # Keep the complete data locally so surface and variable changes need no transfer.
         self.surface_changed()
         self.plotter.reset_camera()
 
-    def selected_data(self):
-        return self.datasets.get(self.surface.currentData(), self.combined)
+    @property
+    def combined(self):
+        if len(self.datasets) == 1:
+            return next(iter(self.datasets.values()))
+        if self._combined is None:
+            import pyvista as pv
 
-    def surface_changed(self):
+            self._combined = pv.MultiBlock(list(self.datasets.values())).combine()
+        return self._combined
+
+    def selected_data(self):
+        mesh = self.datasets.get(self.surface.currentData())
+        return mesh if mesh is not None else self.combined
+
+    def surface_changed(self, *_, field=None):
         if not self.datasets:
             return
-        data = self.selected_data()
-        previous = self.field.currentText()
-        arrays = sorted(set(data.point_data.keys()) | set(data.cell_data.keys()))
+        mesh = self.datasets.get(self.surface.currentData())
+        pieces = [mesh] if mesh is not None else list(self.datasets.values())
+        point_arrays = set.intersection(*(set(piece.point_data.keys()) for piece in pieces))
+        cell_arrays = set.intersection(*(set(piece.cell_data.keys()) for piece in pieces))
+        previous = field or self.field.currentText()
         self.field.blockSignals(True)
         self.field.clear()
-        self.field.addItems(["Solid color", *arrays])
+        self.field.addItems(["Solid color", *sorted(point_arrays | cell_arrays)])
         self.field.setCurrentIndex(max(0, self.field.findText(previous)))
         self.field.blockSignals(False)
         volume = sum(
             mesh.n_cells for mesh in self.datasets.values() if mesh.GetDataObjectType() == 4
         )
         self.stats.setText(
-            f"Selected: {data.n_cells:,} cells / elements · {data.n_points:,} nodes"
+            f"Selected: {sum(piece.n_cells for piece in pieces):,} cells / elements"
+            f" · {sum(piece.n_points for piece in pieces):,} nodes"
             f" · Loaded volume cells: {volume:,}"
         )
         self.redraw()
@@ -148,7 +165,6 @@ class Viewport(QWidget):
             self.plotter.clear_plane_widgets()
             self.plotter.clear()
             self.plotter.add_axes()
-            mesh = self.selected_data()
             name = self.field.currentText()
             scalar = None if name == "Solid color" else name
             options = {
@@ -165,44 +181,20 @@ class Viewport(QWidget):
             self.iso.setVisible(mode == "Contour")
             self.axis.setEnabled(mode in {"Cutting plane", "Clip plane"})
             self.iso.setEnabled(mode == "Contour")
-            if mode != "Full dataset" and self.outline.isChecked():
-                self.plotter.add_mesh(mesh.outline(), color="#81939d")
-            if mode in {"Cutting plane", "Clip plane"}:
-                method = (
-                    self.plotter.add_mesh_slice
-                    if mode == "Cutting plane"
-                    else self.plotter.add_mesh_clip_plane
-                )
-                method(mesh, normal=self.axis.currentText(), **options)
-            elif mode == "Contour":
-                if scalar is None:
-                    self.stats.setText("Choose a scalar variable for the contour")
-                else:
-                    if scalar in mesh.cell_data:
-                        mesh = mesh.cell_data_to_point_data()
-                    if mesh.point_data[scalar].ndim > 1:
-                        import numpy as np
-
-                        mesh = mesh.copy()
-                        mesh["magnitude"] = np.linalg.norm(mesh.point_data[scalar], axis=1)
-                        scalar = "magnitude"
-                        options["scalars"] = scalar
-                    contour = mesh.contour([self.iso.value()], scalars=scalar)
-                    if contour.n_cells:
-                        self.plotter.add_mesh(contour, **options)
-                    else:
-                        self.stats.setText(
-                            f"No contour at {self.iso.value():g}; choose a value inside {mesh.get_data_range(scalar)}"
-                        )
-            else:
-                if getattr(self, "mesh_context", False) and self.surface.currentIndex() == 0:
+            if mode == "Full dataset":
+                mesh = self.datasets.get(self.surface.currentData())
+                if mesh is not None or len(self.datasets) == 1:
+                    self.plotter.add_mesh(self.selected_data(), **options)
+                elif getattr(self, "mesh_context", False):
                     for label, piece in self.datasets.items():
-                        opacity = (
-                            0.15 if label.startswith("blockMesh") and len(self.datasets) > 1 else 1
-                        )
+                        opacity = 0.15 if label.startswith("blockMesh") else 1
                         self.plotter.add_mesh(piece, opacity=opacity, **options)
                 else:
-                    self.plotter.add_mesh(mesh, **options)
+                    import pyvista as pv
+
+                    self.plotter.add_composite(pv.MultiBlock(self.datasets), **options)
+            else:
+                self.add_filter(mode, scalar, options)
             self.plotter.camera_position = camera
             if self.pick:
                 self.plotter.disable_picking()
@@ -216,6 +208,38 @@ class Viewport(QWidget):
         except Exception as error:
             self.error(f"Visualization failed: {error}")
 
+    def add_filter(self, mode, scalar, options):
+        mesh = self.selected_data()
+        if self.outline.isChecked():
+            self.plotter.add_mesh(mesh.outline(), color="#81939d")
+        if mode in {"Cutting plane", "Clip plane"}:
+            method = (
+                self.plotter.add_mesh_slice
+                if mode == "Cutting plane"
+                else self.plotter.add_mesh_clip_plane
+            )
+            method(mesh, normal=self.axis.currentText(), **options)
+            return
+        if scalar is None:
+            self.stats.setText("Choose a scalar variable for the contour")
+            return
+        if scalar in mesh.cell_data:
+            mesh = mesh.cell_data_to_point_data()
+        if mesh.point_data[scalar].ndim > 1:
+            import numpy as np
+
+            mesh = mesh.copy(deep=False)
+            mesh.point_data["magnitude"] = np.linalg.norm(mesh.point_data[scalar], axis=1)
+            scalar = "magnitude"
+            options["scalars"] = scalar
+        contour = mesh.contour([self.iso.value()], scalars=scalar)
+        if contour.n_cells:
+            self.plotter.add_mesh(contour, **options)
+        else:
+            self.stats.setText(
+                f"No contour at {self.iso.value():g}; choose a value inside {mesh.get_data_range(scalar)}"
+            )
+
     def close_renderer(self):
         if self.plotter:
             self.layout.removeWidget(self.plotter)
@@ -223,6 +247,5 @@ class Viewport(QWidget):
             self.plotter.deleteLater()
             self.plotter = None
         self.datasets.clear()
-        if hasattr(self, "combined"):
-            del self.combined
+        self._combined = None
         self.hint.show()
