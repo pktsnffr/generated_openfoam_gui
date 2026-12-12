@@ -155,12 +155,22 @@ the link. Internal relative links are recorded as ZIP symlink entries.
 
 ## Graphical meshing and local visualization
 
-Select a case and open the **Mesh** workspace, then **Load mesh settings**.
+Select a case and open the **Meshing** tab. The app restores the last active
+tab when it starts. **Load mesh settings** reloads the selected case on demand.
 The editor loads expanded blockMesh vertices, hexahedral blocks and boundary
 loops using the server's native `foamDictionary`. Edit cell counts per block,
 vertex coordinates, patch names, mesh types and face loops. Coordinates in the
-vertex table use the dictionary's units; the renderer uses metres. Pick a face
-to select its patch. The **Field conditions** tab edits each initial field's
+vertex table use the dictionary's units, and the renderer uses metres.
+
+Select a row in **Block cells** to outline that block in 3D. In **Vertices**,
+select one or more rows to show their IDs in the preview, or click a vertex
+marker to select its row. To change a block definition, select the block,
+turn on **Pick block corners in 3D**, choose a corner slot, and click the
+replacement vertex. Review **Boundary loops** after changing connectivity
+so patches still match exterior block faces. **Save mesh settings to server**
+writes the ordered vertex IDs to `system/blockMeshDict`.
+
+Pick a face to select its patch. The **Field conditions** tab edits each initial field's
 boundary dictionary, including values and arbitrary OpenFOAM condition types.
 **Move picked face to selected patch** changes loop membership graphically.
 Shared block faces still require compatible subdivisions and grading.

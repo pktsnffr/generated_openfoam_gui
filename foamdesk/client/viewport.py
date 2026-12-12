@@ -20,6 +20,9 @@ class Viewport(QWidget):
         self.datasets = {}
         self._combined = None
         self.pick = None
+        self.pick_actor = None
+        self.overlay = None
+        self._active_pick = None
         self.layout = QVBoxLayout(self)
         row = QHBoxLayout()
         self.surface = QComboBox()
@@ -81,7 +84,7 @@ class Viewport(QWidget):
         self._combined = None
         self.surface_changed(field="Volume")
 
-    def load(self, source, *, prefer_volume=False):
+    def load(self, source, *, prefer_volume=False, reset_camera=True):
         import pyvista as pv
 
         data = pv.read(source) if isinstance(source, (str, list)) else source
@@ -99,6 +102,7 @@ class Viewport(QWidget):
             raise ValueError("This dataset contains no cells")
         self.datasets = datasets
         self._combined = None
+        previous_surface = self.surface.currentData() if not reset_camera else None
         self.surface.blockSignals(True)
         self.surface.clear()
         self.surface.addItem("All surfaces / volume", None)
@@ -107,11 +111,15 @@ class Viewport(QWidget):
             self.surface.addItem(name, name)
             if prefer_volume and not selected and isinstance(mesh, pv.UnstructuredGrid):
                 selected = index
+        if previous_surface in datasets:
+            selected = self.surface.findData(previous_surface)
         self.surface.setCurrentIndex(selected)
         self.surface.blockSignals(False)
         # Keep the complete data locally so surface and variable changes need no transfer.
+        fit = reset_camera or self.plotter is None
         self.surface_changed()
-        self.plotter.reset_camera()
+        if fit and self.plotter is not None:
+            self.plotter.reset_camera()
 
     @property
     def combined(self):
@@ -162,6 +170,7 @@ class Viewport(QWidget):
                 self.layout.addWidget(self.plotter.interactor, 1)
                 self.plotter.set_background("#edf2f5")
             camera = self.plotter.camera_position
+            parallel_scale = self.plotter.camera.parallel_scale
             self.plotter.clear_plane_widgets()
             self.plotter.clear()
             self.plotter.add_axes()
@@ -195,23 +204,41 @@ class Viewport(QWidget):
                     self.plotter.add_composite(pv.MultiBlock(self.datasets), **options)
             else:
                 self.add_filter(mode, scalar, options)
+            if self.overlay:
+                self.overlay()
             self.plotter.camera_position = camera
+            self.plotter.camera.parallel_scale = parallel_scale
+            self.update_picker()
+        except Exception as error:
+            self.error(f"Visualization failed: {error}")
+
+    def update_picker(self):
+        if self.pick != self._active_pick:
+            self.plotter.disable_picking()
+            self._active_pick = None
             if self.pick:
-                self.plotter.disable_picking()
                 self.plotter.enable_surface_point_picking(
                     callback=self.pick,
+                    picker="cell",
                     use_picker=True,
                     left_clicking=True,
                     show_message=False,
                     show_point=False,
                 )
-        except Exception as error:
-            self.error(f"Visualization failed: {error}")
+                self._active_pick = self.pick
+        if self.pick:
+            picker = self.plotter.iren.picker
+            picker.InitializePickList()
+            picker.SetPickFromList(self.pick_actor is not None)
+            # Redraw replaces the marker actor, so the pick list must follow it.
+            actor = self.plotter.renderer.actors.get(self.pick_actor)
+            if actor is not None:
+                picker.AddPickList(actor)
 
     def add_filter(self, mode, scalar, options):
         mesh = self.selected_data()
         if self.outline.isChecked():
-            self.plotter.add_mesh(mesh.outline(), color="#81939d")
+            self.plotter.add_mesh(mesh.outline(), color="#81939d", pickable=False)
         if mode in {"Cutting plane", "Clip plane"}:
             method = (
                 self.plotter.add_mesh_slice
@@ -248,4 +275,5 @@ class Viewport(QWidget):
             self.plotter = None
         self.datasets.clear()
         self._combined = None
+        self._active_pick = None
         self.hint.show()

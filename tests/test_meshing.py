@@ -111,6 +111,54 @@ def test_native_mesh_settings_cells_bc_conflicts_clear_and_marker(meshing_servic
     assert any("save_mesh_settings" in event["message"] for event in service.history("mesh"))
 
 
+def test_block_vertex_assignment_validates_topology_and_preserves_grading(meshing_service):
+    service = meshing_service
+    path = "system/blockMeshDict"
+    old = service.read_file("mesh", path)
+    source = """FoamFile { format ascii; class dictionary; object blockMeshDict; }
+vertices ((0 0 0) (1 0 0) (1 1 0) (0 1 0) (0 0 1) (1 0 1) (1 1 1) (0 1 1)
+          (-1 0 0) (-1 1 0) (-1 0 1) (-1 1 1));
+ratio 2;
+cells 4;
+blocks (hex (0 1 2 3 4 5 6 7) fluid ($cells 4 4) simpleGrading ($ratio 1 1));
+boundary (inlet {type patch; faces ((0 4 7 3));});
+"""
+    service.save_file("mesh", path, source, old["revision"])
+    params = {"case": "mesh"}
+    settings = service.dispatch("mesh_settings", params)
+
+    for change, error in (
+        ({"index": 1}, "block selection"),
+        ({"vertices": [0, 1, 2, 3, 4, 5, 6, 12]}, "eight valid vertex IDs"),
+        ({"vertices": [0, 1, 2, 3, 4, 5, 6]}, "eight valid vertex IDs"),
+        ({"vertices": [8, 1, 2, 9, 10, 5, 6, 11]}, "Boundary inlet face"),
+    ):
+        invalid = copy.deepcopy(settings)
+        invalid["blocks"][0].update(change)
+        with pytest.raises(ValueError, match=error):
+            service.dispatch("save_mesh_settings", {**params, "settings": invalid})
+
+    duplicate = {**settings, "blocks": settings["blocks"] * 2}
+    with pytest.raises(ValueError, match="repeated block selection"):
+        service.dispatch("save_mesh_settings", {**params, "settings": duplicate})
+    assert service.read_file("mesh", path)["text"] == source
+    settings["blocks"][0]["vertices"] = [8, 1, 2, 9, 10, 5, 6, 11]
+    settings["patches"][0]["faces"] = [[8, 10, 11, 9]]
+    saved = service.dispatch("save_mesh_settings", {**params, "settings": settings})
+    assert saved["blocks"] == settings["blocks"]
+    blocks = parse_value(service.entry("mesh", path, "blocks")["value"])
+    assert blocks == [
+        "hex",
+        [8, 1, 2, 9, 10, 5, 6, 11],
+        "fluid",
+        ["$cells", 4, 4],
+        "simpleGrading",
+        ["$ratio", 1, 1],
+    ]
+    result = completed(service, service.start_job("mesh", "blockMesh", str(uuid.uuid4())))
+    assert "nCells: 64" in result["text"]
+
+
 def test_custom_geometry_is_used_by_native_snappy(meshing_service):
     import numpy as np
     import pyvista as pv

@@ -44,11 +44,15 @@ def test_close_clears_temporary_previews_and_preserves_downloads(tmp_path, monke
     saved = tmp_path / "saved-case.zip"
     saved.write_bytes(b"explicitly saved")
     window.saved_connection.setValue("host", "cluster")
+    window.tabs.setCurrentWidget(window.data_plot)
     assert window.close()
     assert not preview.exists()
     assert not legacy.exists()
     assert saved.read_bytes() == b"explicitly saved"
     assert window.saved_connection.value("host") == "cluster"
+    reopened = Window()
+    assert reopened.tabs.currentWidget() is reopened.data_plot
+    assert reopened.close()
     app.processEvents()
 
 
@@ -153,7 +157,8 @@ def test_case_tree_monitor_and_job_advancement_keep_solver_history(tmp_path, mon
         root.child(i) for i in range(root.childCount()) if root.child(i).text(0) == "2.5"
     )
     window.files.setCurrentItem(time_node.child(0))
-    window.workspace_changed("Results")
+    window.tabs.setCurrentWidget(window.viewer)
+    window.operation.setCurrentText("postprocess")
     window.use_selected_field()
     assert window.operation.currentText() == "postprocess"
     assert window.result_time.currentData() == "2.5"
@@ -186,6 +191,32 @@ def test_case_tree_monitor_and_job_advancement_keep_solver_history(tmp_path, mon
     window.watch_job("another-job", "reconstruct")
     assert list(window.curves["p"].getData()[0]) == [1, 2]
     window.close()
+    app.processEvents()
+
+
+def test_meshing_tab_loads_case_without_changing_operation(tmp_path, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setattr(QStandardPaths, "writableLocation", lambda _: str(tmp_path))
+    app = QApplication.instance() or QApplication([])
+    window = Window()
+    window.info = {"mesh_editor": True}
+    submit = Mock()
+    window.remote = SimpleNamespace(isRunning=lambda: True, submit=submit)
+    window.operation.setCurrentText("solve")
+
+    window.select_case("first")
+    submit.assert_not_called()
+    window.tabs.setCurrentWidget(window.mesh_editor)
+    submit.assert_called_once_with("mesh_settings", case="first")
+    window.tabs.setCurrentWidget(window.viewer)
+    window.tabs.setCurrentWidget(window.mesh_editor)
+    submit.assert_called_once()
+    assert window.operation.currentText() == "solve"
+
+    window.select_case("second")
+    submit.assert_called_with("mesh_settings", case="second")
+    window.remote = None
+    assert window.close()
     app.processEvents()
 
 
@@ -286,6 +317,53 @@ def test_graphical_boundary_edits_survive_patch_switch_and_json(tmp_path, monkey
     assert submitted["fields"][0]["boundaries"]["inlet"]["value"]["__foam_tokens__"] == [
         "uniform",
         [2, 0, 0],
+    ]
+    editor.dirty = False
+    window.close()
+    app.processEvents()
+
+
+def test_picked_vertex_changes_only_the_selected_corner(tmp_path, monkeypatch):
+    from foamdesk.client.viewport import Viewport
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setattr(QStandardPaths, "writableLocation", lambda _: str(tmp_path))
+    monkeypatch.setattr(Viewport, "load", Mock())
+    app = QApplication.instance() or QApplication([])
+    window = Window()
+    window.request = Mock()
+    window.select_case("edited")
+    editor = window.mesh_editor
+    editor.load(
+        {
+            "vertices": [[x, y, z] for z in (0, 1) for x, y in ((0, 0), (1, 0), (1, 1), (0, 1))]
+            + [[1.2, 1, 1]],
+            "scale": [1, 1, 1],
+            "inside_point": [0, 0, 0],
+            "blocks": [{"vertices": list(range(8)), "cells": [2, 3, 4], "index": 2}],
+            "patches": [],
+            "fields": [],
+            "surfaces": [],
+            "revisions": {},
+        }
+    )
+
+    editor.blocks.selectRow(0)
+    editor.pages.setCurrentIndex(1)
+    editor.pick_vertex(8)
+    assert editor.vertices.currentRow() == 8
+    assert not editor.dirty
+
+    editor.pages.setCurrentIndex(0)
+    editor.pick_corners.setChecked(True)
+    editor.corner.setCurrentIndex(6)
+    editor.pick_vertex(8)
+    assert editor.dirty
+    editor.save()
+    window.request.assert_called_once()
+    assert window.request.call_args.args == ("save_mesh_settings",)
+    assert window.request.call_args.kwargs["settings"]["blocks"] == [
+        {"vertices": [0, 1, 2, 3, 4, 5, 8, 7], "cells": [2, 3, 4], "index": 2}
     ]
     editor.dirty = False
     window.close()
