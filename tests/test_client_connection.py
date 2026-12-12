@@ -235,6 +235,8 @@ def test_install_visibility_case_operations_and_deleted_tree(tmp_path, monkeypat
 def test_graphical_boundary_edits_survive_patch_switch_and_json(tmp_path, monkeypatch):
     import json
 
+    import pyvista as pv
+
     from foamdesk.client.viewport import Viewport
 
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
@@ -265,7 +267,12 @@ def test_graphical_boundary_edits_survive_patch_switch_and_json(tmp_path, monkey
     editor = window.mesh_editor
     editor.load(data)
     assert not editor.dirty
+    geometry = pv.Cube().triangulate()
+    editor.load_geometry("example.stl", "constant/geometry/example.stl", (geometry, ["body"]))
+    assert editor.regions.rowCount() == 1
+    assert not editor.dirty
     editor.patches.selectRow(0)
+    assert not editor.dirty
     editor.condition_type.setCurrentText("fixedValue")
     editor.condition_value.setText("uniform (2 0 0)")
     editor.apply_condition()

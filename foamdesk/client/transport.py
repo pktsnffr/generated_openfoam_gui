@@ -523,6 +523,7 @@ class Remote(QThread):
 
     async def perform(self, action, params):
         original = dict(params)
+        envelope = {"request": original}
         try:
             if action == "install":
                 command = (
@@ -547,7 +548,7 @@ class Remote(QThread):
                         if getattr(self, "agent_info", {}).get("mesh_editor"):
                             await self.rpc("uploaded", **params)
                             if regions is not None:
-                                await self.rpc(
+                                envelope["mesh_settings"] = await self.rpc(
                                     "register_geometry", timeout=180, regions=regions, **params
                                 )
                 result = local
@@ -560,7 +561,7 @@ class Remote(QThread):
             else:
                 timeout = 180 if action in {"mesh_settings", "save_mesh_settings"} else 45
                 result = await self.rpc(action, timeout=timeout, **params)
-            self.result.emit(action, {"request": original, "data": result})
+            self.result.emit(action, {**envelope, "data": result})
         except Exception as error:
             self.error.emit(f"{action}: {error}")
 

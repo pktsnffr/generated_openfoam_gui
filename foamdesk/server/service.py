@@ -27,6 +27,7 @@ from .runtime import (
     atomic_write,
     environment,
     find_bashrc,
+    foam_environment_scope,
     run_foam,
 )
 
@@ -170,22 +171,23 @@ class Service:
         }
         if method not in methods:
             raise ValueError(f"Unknown method {method}")
-        if (
-            method
-            in {
-                "start_job",
-                "save_file",
-                "graceful_stop",
-                "save_mesh_settings",
-                "register_geometry",
-            }
-            or (method == "entry" and params.get("value") is not None)
-            or (method == "transfer_path" and params.get("upload"))
-        ):
-            with self.case_lock(params["case"]):
+        with foam_environment_scope():
+            if (
+                method
+                in {
+                    "start_job",
+                    "save_file",
+                    "graceful_stop",
+                    "save_mesh_settings",
+                    "register_geometry",
+                }
+                or (method == "entry" and params.get("value") is not None)
+                or (method == "transfer_path" and params.get("upload"))
+            ):
+                with self.case_lock(params["case"]):
+                    result = methods[method](**params)
+            else:
                 result = methods[method](**params)
-        else:
-            result = methods[method](**params)
         if method in {"save_file", "save_mesh_settings", "start_job", "graceful_stop"} or (
             method == "entry" and params.get("value") is not None
         ):
@@ -326,43 +328,66 @@ class Service:
         self.record_history(name, f"Created case from {tutorial or source}")
         return self.files(name)
 
-    def files(self, case):
+    def scan_case(self, case):
         root = self.case_path(case)
         if not root.is_dir():
             raise ValueError("Case directory does not exist")
+        pending = [(root, "")]
+        while pending:
+            folder, prefix = pending.pop()
+            # An external process may have moved a directory since we listed its parent.
+            if folder.resolve() != folder:
+                continue
+            try:
+                with os.scandir(folder) as directory:
+                    entries = sorted(directory, key=lambda entry: entry.name)
+            except OSError:
+                if folder == root:
+                    raise
+                continue
+            folders = []
+            files = []
+            for entry in entries:
+                name = entry.name
+                relative = prefix + name
+                if entry.is_dir(follow_symlinks=False):
+                    if not name.startswith("."):
+                        folders.append((Path(entry.path), relative + "/"))
+                        yield relative, None
+                elif not name.startswith(".foamdesk-") and not name.endswith(".foamdesk-backup"):
+                    if entry.is_file(follow_symlinks=False) or (
+                        entry.is_symlink()
+                        and entry.is_file()
+                        and Path(entry.path).resolve().is_relative_to(root)
+                    ):
+                        files.append((relative, entry))
+            yield from files
+            pending.extend(reversed(folders))
+
+    @staticmethod
+    def describe_entries(scanned):
         result = []
-        for folder, directories, filenames in os.walk(root, followlinks=False):
-            parent = Path(folder)
-            directories[:] = sorted(
-                d for d in directories if not d.startswith(".") and not (parent / d).is_symlink()
-            )
-            result.extend(
-                {"path": (parent / d).relative_to(root).as_posix(), "directory": True}
-                for d in directories
-            )
-            for filename in sorted(filenames):
-                path = parent / filename
-                if (
-                    not path.is_file()
-                    or not path.resolve().is_relative_to(root)
-                    or filename.startswith(".foamdesk-")
-                    or filename.endswith(".foamdesk-backup")
-                ):
-                    continue
+        for path, entry in scanned:
+            if entry is None:
+                result.append({"path": path, "directory": True})
+            else:
                 try:
-                    size = path.stat().st_size
+                    result.append({"path": path, "size": entry.stat().st_size})
                 except FileNotFoundError:
-                    continue  # The solver can discard old time files while listing the case.
-                result.append({"path": path.relative_to(root).as_posix(), "size": size})
+                    continue  # The solver may delete old time files during the scan.
         return result
 
+    def files(self, case):
+        return self.describe_entries(self.scan_case(case))
+
     def file_snapshot(self, case, known_revision=None):
-        entries = self.files(case)
+        scanned = list(self.scan_case(case))
         # Tree structure is unchanged when a solver only appends to existing files.
-        stamp = revision(
-            json.dumps([(item["path"], item.get("directory", False)) for item in entries]).encode()
-        )
-        return {"revision": stamp, "entries": entries if stamp != known_revision else None}
+        stamp = revision(json.dumps([(path, entry is None) for path, entry in scanned]).encode())
+        return {
+            "revision": stamp,
+            "entries": self.describe_entries(scanned) if stamp != known_revision else None,
+        }
 
     def prepare_decomposition(self, case, processes):
         relative = "system/decomposeParDict"
