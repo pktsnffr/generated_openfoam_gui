@@ -188,13 +188,17 @@ code-generated topology, grading expressions, feature extraction, layer controls
 and specialized region workflows remain available in **Case parameters**.
 This editor provides polygon and triangle selection rather than a CAD modeller.
 
-**View generated cells** runs a full-volume VTK export, downloads its compressed
-results and opens the actual mesh in the meshing workspace. The optional checkbox
+**View generated cells** exports the complete mesh from `constant`, without
+solution fields, downloads its compressed output and opens it in the meshing
+workspace. For a parallel mesh, it first reconstructs the constant mesh with
+Foundation 14 `reconstructPar -noFields`. The optional checkbox
 under **Mesh controls** does this after meshing completes. The preview reports
-cell/element and node counts; choose a volume dataset to inspect volume cells.
+cell/element and node counts and initially selects the volume dataset. Native
+polyhedral cells are retained in VTK so counts are not inflated by splitting
+polyhedra into extra display elements.
 Select surface-with-edges, wireframe or nodes to inspect distribution, or compute
-**Cell sizes** and color by volume or area. Parallel meshes need reconstruction
-before a serial export.
+**Cell sizes** and color by volume or area. Solution-field exports need reconstruction
+before a serial export; mesh previews reconstruct the mesh automatically.
 
 The **3D view** retains named VTK blocks and boundary surfaces. Choose a surface
 and variable, then use **Cutting plane**, **Clip plane** or **Contour**. Drag the

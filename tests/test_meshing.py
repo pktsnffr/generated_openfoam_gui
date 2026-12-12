@@ -146,8 +146,22 @@ def test_custom_geometry_is_used_by_native_snappy(meshing_service):
         field["boundaries"]["obstacle"] = field["boundaries"].pop("bodyWall")
     service.dispatch("save_mesh_settings", {"case": "mesh", "settings": settings})
     completed(service, service.start_job("mesh", "blockMesh", str(uuid.uuid4())))
-    result = completed(service, service.start_job("mesh", "snappyHexMesh", str(uuid.uuid4())))
+    result = completed(
+        service, service.start_job("mesh", "snappyHexMesh", str(uuid.uuid4()), processes=2)
+    )
     assert "body.stl" in result["text"] or "body" in result["text"]
+    preview = service.start_job("mesh", "export", str(uuid.uuid4()), mesh_only=True)
+    assert preview["before"][0][0] == "reconstructPar"
+    completed(service, preview)
+    import zipfile
+
+    output = editor.root / "preview"
+    with zipfile.ZipFile(editor.root / "foamdesk-export.zip") as archive:
+        archive.extractall(output)
+    volume = pv.read(next(path for path in output.rglob("*.vtk") if path.parent.name == "VTK"))
+    assert volume.n_cells > 512
+    assert volume.n_cells == len(set(volume.cell_data["cellID"]))
+    assert "U" not in volume.array_names
     boundary = (editor.root / "constant/polyMesh/boundary").read_text()
     assert "obstacle" in boundary
     assert len(service.history("mesh")) >= 3

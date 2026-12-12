@@ -41,7 +41,7 @@ OPERATIONS = {
     "restart": ["foamRun"],
     "decompose": ["decomposePar", "-force"],
     "reconstruct": ["reconstructPar", "-latestTime"],
-    "export": ["foamToVTK", "-latestTime"],
+    "export": ["foamToVTK", "-latestTime", "-polyhedra", "polyhedra"],
     "postprocess": ["foamPostProcess", "-latestTime"],
 }
 
@@ -196,6 +196,8 @@ class Service:
             )
             if method == "start_job" and params.get("arguments"):
                 detail += " " + shlex.join(params["arguments"])
+            if method == "start_job" and params.get("mesh_only"):
+                detail += " (mesh only)"
             self.record_history(params["case"], f"{method}: {detail}")
         return result
 
@@ -507,6 +509,7 @@ class Service:
         surface_only=False,
         result_time=None,
         function=None,
+        mesh_only=False,
     ):
         job_file = self.job_record(request_id)
         if job_file.exists():
@@ -533,7 +536,22 @@ class Service:
                 raise ValueError("Provide an executable and its arguments")
         else:
             arguments = list(OPERATIONS[operation])
-        if operation in {"export", "postprocess"}:
+        if mesh_only:
+            if operation != "export":
+                raise ValueError("Mesh-only output requires the export operation")
+            arguments = [
+                "foamToVTK",
+                "-constant",
+                "-noZero",
+                "-time",
+                "0",
+                "-fields",
+                "()",
+                "-noFunctionObjects",
+                "-polyhedra",
+                "polyhedra",
+            ]
+        if operation in {"export", "postprocess"} and not mesh_only:
             if fields:
                 if not all(
                     isinstance(field, str) and re.fullmatch(r"[\w.]+", field) for field in fields
@@ -550,7 +568,7 @@ class Service:
             raise ValueError("A working OpenFOAM installation is required")
         if not (root / "system/controlDict").exists():
             raise ValueError("The case has no controlDict")
-        if operation in {"postprocess", "export"} and result_time is not None:
+        if operation in {"postprocess", "export"} and result_time is not None and not mesh_only:
             if (
                 not re.fullmatch(r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", result_time)
                 or not self.file_path(case, result_time).is_dir()
@@ -560,6 +578,22 @@ class Service:
         if operation == "postprocess" and function:
             arguments += ["-func", function]
         before = []
+        if mesh_only and any(
+            path.is_dir() and re.fullmatch(r"processors?\d+(?:_\d+-\d+)?", path.name)
+            for path in root.glob("processor*")
+        ):
+            before.append(
+                [
+                    "reconstructPar",
+                    "-constant",
+                    "-noZero",
+                    "-time",
+                    "0",
+                    "-noFields",
+                    "-noLagrangian",
+                    "-noSets",
+                ]
+            )
         if operation == "decompose" and processes is not None:
             if count < 2:
                 raise ValueError("Select at least two CPUs to decompose a case")
@@ -597,6 +631,7 @@ class Service:
             "arguments": arguments,
             "before": before,
             "cpus": count,
+            "mesh_only": mesh_only,
             "bashrc": self.bashrc,
             "cwd": str(job_cwd),
             "case_root": str(root),

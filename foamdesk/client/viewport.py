@@ -24,13 +24,16 @@ class Viewport(QWidget):
         self.surface = QComboBox()
         self.surface.setMinimumWidth(160)
         self.surface.currentIndexChanged.connect(self.surface_changed)
+        row.addWidget(QLabel("Surface"))
+        row.addWidget(self.surface, 1)
+        self.layout.addLayout(row)
+        row = QHBoxLayout()
         self.field = QComboBox()
         self.field.currentTextChanged.connect(self.redraw)
         self.style = QComboBox()
         self.style.addItems(["Surface", "Surface with edges", "Wireframe", "Nodes"])
         self.style.currentTextChanged.connect(self.redraw)
         for label, widget in [
-            ("Surface", self.surface),
             ("Variable", self.field),
             ("Display", self.style),
         ]:

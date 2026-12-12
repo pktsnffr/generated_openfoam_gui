@@ -444,6 +444,11 @@ class Window(QMainWindow):
         if not self.case:
             self.report_error("Select a case to inspect its generated mesh")
             return
+        if self.info and not self.info.get("mesh_editor"):
+            self.report_error(
+                "Reconnect after server jobs finish to enable the updated mesh preview"
+            )
+            return
         if self.mesh_editor.dirty:
             self.report_error("Save mesh settings before exporting the generated mesh")
             return
@@ -454,6 +459,7 @@ class Window(QMainWindow):
             operation="export",
             request_id=self.preview_job_request,
             surface_only=False,
+            mesh_only=True,
         )
 
     def log(self, text):
@@ -1017,6 +1023,16 @@ class Window(QMainWindow):
             if target == "mesh":
                 view.pick = None
             view.load(path)
+            if target == "mesh":
+                volume = next(
+                    (
+                        i + 1
+                        for i, mesh in enumerate(view.datasets.values())
+                        if mesh.GetDataObjectType() == 4
+                    ),
+                    0,
+                )
+                view.surface.setCurrentIndex(volume)
             self.plotter = self.viewer.plotter
             self.tabs.setCurrentIndex(4 if target == "mesh" else 0)
             self.statusBar().showMessage(
