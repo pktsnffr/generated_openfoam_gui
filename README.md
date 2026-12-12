@@ -54,8 +54,9 @@ finish to apply it. The connection status displays the agent version.
 
 If OpenFOAM is absent or differs from the target release, the desktop offers to
 install Foundation 14. The server installer determines the installation method.
-Selecting **Install OpenFOAM 14** while disconnected opens the connection dialog
-and offers installation after the remote agent has been checked.
+The **Install OpenFOAM 14** ribbon button appears only after the server reports
+that no working OpenFOAM installation was found. Installation and environment
+configuration run entirely in the server payload.
 
 | Remote OS | Installation |
 | --- | --- |
@@ -95,7 +96,9 @@ entry automatically.
 1. Select **New tutorial case** and pick a case from the server's installed
    OpenFOAM tutorials. Tutorial paths include the solver or example category.
    Some tutorials need preparation from their `Allrun` instructions. **Import
-   remote case** copies an existing case into the workspace.
+   remote case** copies an existing case into the workspace. Every newly created
+   or imported case contains an empty `case.foam` marker, which ParaView can open
+   with its OpenFOAM reader after downloading the full case.
 2. Expand folders in the case browser. Edit dictionaries in the text editor and
    upload surfaces to `constant/geometry`. Cases with an existing legacy
    `constant/triSurface` folder keep using it. The tree also exposes the
@@ -150,6 +153,76 @@ The agent streams the ZIP directly over SSH. If the case uses a link to a file
 outside the case directory, copy that dependency into the case first and update
 the link. Internal relative links are recorded as ZIP symlink entries.
 
+## Graphical meshing and local visualization
+
+Select a case and open the **Mesh** workspace, then **Load mesh settings**.
+The editor loads expanded blockMesh vertices, hexahedral blocks and boundary
+loops using the server's native `foamDictionary`. Edit cell counts per block,
+vertex coordinates, patch names, mesh types and face loops. Coordinates in the
+vertex table use the dictionary's units; the renderer uses metres. Pick a face
+to select its patch. The **Field conditions** tab edits each initial field's
+boundary dictionary, including values and arbitrary OpenFOAM condition types.
+**Move picked face to selected patch** changes loop membership graphically.
+Shared block faces still require compatible subdivisions and grading.
+
+**Upload geometry** accepts STL, OBJ, PLY and supported VTK surfaces, triangulates
+them locally and uploads a named ASCII STL into the case. The server registers
+it in `snappyHexMeshDict`, creates the standard meshing/quality configuration if
+needed, and initializes new region conditions from a wall patch in the tutorial.
+Review those conditions before solving. The geometry opens in the mesh preview
+alongside the background block boundaries. Existing ASCII STL solid names are
+retained; other inputs are grouped at sharp edges and disconnected components.
+Use **Geometry regions** to rename boundaries and set their mesh types. Rectangle
+selection can assign a subset of triangles to a new STL region. This writes the
+updated geometry to the server; save the mesh settings afterward to register the
+new region and its field conditions. Shapes do not determine physical inlet,
+outlet or wall conditions automatically.
+
+Set surface refinement levels and a point inside the fluid region, in metres,
+then **Save mesh settings to server**. This saves blockMesh/snappyHexMesh entries
+and initial-field boundary conditions, with revision checks and backups. Mesh
+settings cannot be saved while a case operation is active. Run `blockMesh`,
+`snappyHexMesh` where configured, and `checkMesh`. Imported surfaces and the
+fluid point must fit the intended background mesh. Complex curved blocks,
+code-generated topology, grading expressions, feature extraction, layer controls
+and specialized region workflows remain available in **Case parameters**.
+This editor provides polygon and triangle selection rather than a CAD modeller.
+
+**View generated cells** exports the complete mesh from `constant`, without
+solution fields, downloads its compressed output and opens it in the meshing
+workspace. For a parallel mesh, it first reconstructs the constant mesh with
+Foundation 14 `reconstructPar -noFields`. The optional checkbox
+under **Mesh controls** does this after meshing completes. The preview reports
+cell/element and node counts and initially selects the volume dataset. Native
+polyhedral cells are retained in VTK so counts are not inflated by splitting
+polyhedra into extra display elements.
+Select surface-with-edges, wireframe or nodes to inspect distribution, or compute
+**Cell sizes** and color by volume or area. Solution-field exports need reconstruction
+before a serial export; mesh previews reconstruct the mesh automatically.
+
+The **3D view** retains named VTK blocks and boundary surfaces. Choose a surface
+and variable, then use **Cutting plane**, **Clip plane** or **Contour**. Drag the
+plane widget for interactive cuts; set the contour value for an isosurface.
+Vector contours use magnitude. Include the volume in an export for internal
+cuts and contours. These filters run locally after the download and need no
+additional network traffic. For very large datasets or ParaView's full filter,
+animation and multi-region tools, download the entire case with **Zip Download**
+and open `case.foam` in local ParaView. The built-in viewer supports rapid checks
+and does not reproduce ParaView's full pipeline editor.
+
+Right-click an `Allclean`, `AllClean` or `allClean` file in the case tree and select
+**Clear case** to run that script on the server. Its own instructions determine
+which generated data are removed. The case marker is restored afterward. Both
+the job list and **Case operations** history belong to the selected case and are
+loaded from persistent server records when switching cases. File saves, mesh
+changes, geometry uploads and command launches are recorded there.
+
+Toggle **Server console** in the ribbon to show the optional command workspace.
+Commands execute through Bash in the selected case, with OpenFOAM initialized,
+and use the existing job supervision, output logging and cancellation controls.
+This is a command runner, not an interactive PTY; interactive programs should
+use a separate SSH terminal.
+
 ## Parameter editing
 
 Every case file is visible in the browser, including `0`, `constant`, `system`
@@ -167,15 +240,20 @@ Foundation 14's default dictionary handling preserves function entries without
 expanding them during validation.
 
 Saves check the loaded file's SHA256 revision, validate dictionary syntax and
-balanced delimiters, retain a `.foamdesk-backup`, and atomically replace the
-file. Reload externally changed files before saving. Disable dictionary
+balanced delimiters, retain the previous contents at
+`.foamdesk-backups/<relative path>.foamdesk-backup`, and atomically replace the
+file. Backups are kept outside time folders so OpenFOAM and ParaView do not
+interpret old field definitions as additional fields. Legacy adjacent backups
+are moved there before a case operation or ZIP download. Reload externally changed files before saving. Disable dictionary
 validation when editing other text formats. Runtime parameter rereading depends
 on the selected solver and `runTimeModifiable`. Static settings take effect at
 the next appropriate meshing or solver operation.
 
 The text editor handles files up to 2 MiB. Large field arrays and binary data
-can be downloaded and visualized. The browser currently bounds listings at
-20,000 entries per case.
+can be downloaded and visualized. The browser has no entry-count limit. It
+checks for changed directories approximately every nine seconds and removes
+deleted cases and folders. Unchanged listings are represented by a revision
+instead of sending the complete tree again.
 
 ## Connection and data behavior
 
@@ -236,3 +314,5 @@ Release and installation references are maintained by the Foundation.
 [Ubuntu installation](https://openfoam.org/download/14-ubuntu/)
 [OpenFOAM 14 case geometry](https://doc.cfd.direct/openfoam/user-guide-v14/snappyhexmesh)
 [OpenFOAM 14 parallel workflow](https://doc.cfd.direct/openfoam/user-guide-v14/running-applications-parallel)
+
+[ParaView OpenFOAM reader and case.foam](https://docs.paraview.org/en/latest/UsersGuide/dataIngestion.html#openfoam-files)

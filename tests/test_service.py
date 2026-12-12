@@ -39,10 +39,7 @@ def test_save_preserves_backup_and_round_trips_unknown_parameters(service):
     saved = service.save_file("example", "system/controlDict", text, original["revision"], False)
     assert service.read_file("example", "system/controlDict") == saved
     assert saved["text"] == text
-    assert (
-        service.file_path("example", "system/controlDict.foamdesk-backup").read_text()
-        == original["text"]
-    )
+    assert service.backup_path("example", "system/controlDict").read_text() == original["text"]
 
 
 def test_case_paths_and_symlinks_cannot_escape(service, tmp_path):
@@ -212,7 +209,7 @@ def test_real_geometric_decomposition_resizes_grid_to_24_cpus(real_service):
         "1",
     ]
     assert service.entry(case, path, "hierarchical/order")["value"] == "xyz"
-    assert service.file_path(case, path + ".foamdesk-backup").read_text() == original
+    assert service.backup_path(case, path).read_text() == original
     assert len(list(service.case_path(case).glob("processor*"))) == 24
 
 
@@ -222,6 +219,7 @@ def test_case_zip_contents_and_locks(service):
     (root / ".foamdesk-preview.zip").write_bytes(b"scratch")
     (root / "0").mkdir()
     (root / "0/U").write_bytes(b"velocity")
+    (root / "0/U.foamdesk-backup").write_bytes(b"previous velocity")
     (root / "0/copiedU").symlink_to("U")
     bundle = io.BytesIO()
     with service.case_lock("example"), pytest.raises(ValueError, match="ZIP download"):
@@ -231,8 +229,11 @@ def test_case_zip_contents_and_locks(service):
         assert "example/system/controlDict" in archive.namelist()
         assert "example/postProcessing/empty/" in archive.namelist()
         assert archive.read("example/0/U") == b"velocity"
+        assert "example/0/U.foamdesk-backup" not in archive.namelist()
+        assert archive.read("example/.foamdesk-backups/0/U.foamdesk-backup") == b"previous velocity"
         assert archive.read("example/0/copiedU") == b"U"
         assert "example/.foamdesk-preview.zip" not in archive.namelist()
+    assert not (root / "0/U.foamdesk-backup").exists()
     (root / "outside").symlink_to(root.parent.parent)
     with pytest.raises(ValueError, match="outside the case"):
         write_case_zip(service, "example", io.BytesIO())

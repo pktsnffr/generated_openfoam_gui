@@ -5,6 +5,7 @@ import re
 import shlex
 import shutil
 import sys
+import time
 import uuid
 import zipfile
 from pathlib import Path, PurePosixPath
@@ -29,6 +30,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -42,8 +44,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .meshing import MeshEditor
 from .monitor import JobLog, TableMonitor
 from .transport import PROFILE_FIELDS, VTK_COLLECTIONS, Remote
+from .viewport import Viewport
 
 JOB_ORDER = (
     "blockMesh",
@@ -141,6 +145,12 @@ class Window(QMainWindow):
         self.saved_connection = QSettings(
             str(self.local_state / "connection.ini"), QSettings.Format.IniFormat
         )
+        self.tree_revision = None
+        self.tree_pending = False
+        self.tree_tick = 0
+        self.preview_job_request = None
+        self.mesh_export_job = None
+        self.pending_geometry = None
         self.build_interface()
         self.timer = QTimer(self)
         self.timer.setInterval(1500)
@@ -160,7 +170,8 @@ class Window(QMainWindow):
         self.action(toolbar, "Connect", self.connect_server)
         self.action(toolbar, "Disconnect", self.disconnect_server)
         toolbar.addSeparator()
-        self.action(toolbar, "Install OpenFOAM 14", self.install_openfoam)
+        self.install_action = self.action(toolbar, "Install OpenFOAM 14", self.install_openfoam)
+        self.install_action.setVisible(False)
         self.action(toolbar, "OpenFOAM path", self.configure_openfoam)
         self.action(toolbar, "Save install log", self.save_install_log)
         toolbar.addSeparator()
@@ -171,28 +182,18 @@ class Window(QMainWindow):
 
         self.tabs = QTabWidget()
         self.setCentralWidget(self.tabs)
-        self.viewer = QWidget()
-        self.viewer_layout = QVBoxLayout(self.viewer)
-        viewer_tools = QHBoxLayout()
+        self.viewer = Viewport(self.report_error)
+        tools = QHBoxLayout()
         for title, callback in [
             ("Open local VTK / geometry", self.open_local),
             ("View selected remote file", self.view_remote),
-            ("Upload geometry", self.upload_geometry),
+            ("Download and view VTK export", self.download_export),
         ]:
             button = QPushButton(title)
             button.clicked.connect(callback)
-            viewer_tools.addWidget(button)
-        self.viewer_layout.addLayout(viewer_tools)
-        color_row = QHBoxLayout()
-        color_row.addWidget(QLabel("Color field"))
-        self.color_field = QComboBox()
-        self.color_field.addItem("Solid color")
-        self.color_field.currentTextChanged.connect(self.color_changed)
-        color_row.addWidget(self.color_field, 1)
-        self.viewer_layout.addLayout(color_row)
-        self.viewer_hint = QLabel("Open geometry or a VTK result to start the 3D viewport.")
-        self.viewer_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.viewer_layout.addWidget(self.viewer_hint, 1)
+            tools.addWidget(button)
+        self.viewer.layout.insertLayout(0, tools)
+        self.color_field = self.viewer.field
         self.tabs.addTab(self.viewer, "3D view")
 
         parameter_page = QWidget()
@@ -258,9 +259,16 @@ class Window(QMainWindow):
         self.data_plot.showGrid(x=True, y=True, alpha=0.2)
         self.tabs.addTab(self.data_plot, "Sampled data")
 
+        self.mesh_editor = MeshEditor(self)
+        self.tabs.addTab(self.mesh_editor, "Meshing")
+        self.build_server_console(toolbar)
+
         self.files = QTreeWidget()
+        self.files.setMinimumWidth(210)
         self.files.setHeaderLabel("Cases and files")
         self.files.itemClicked.connect(self.choose_item)
+        self.files.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.files.customContextMenuRequested.connect(self.case_menu)
         self.files.itemDoubleClicked.connect(self.open_result)
         self.dock("Case browser", self.files, Qt.DockWidgetArea.LeftDockWidgetArea)
         workspaces = QListWidget()
@@ -320,6 +328,8 @@ class Window(QMainWindow):
         self.jobs.itemClicked.connect(self.select_job)
         jobs_layout.addWidget(self.jobs)
         self.dock("Simulation jobs", job_panel, Qt.DockWidgetArea.RightDockWidgetArea)
+        self.operations = QListWidget()
+        self.dock("Case operations", self.operations, Qt.DockWidgetArea.BottomDockWidgetArea)
         self.console = QPlainTextEdit()
         self.console.setReadOnly(True)
         self.console.setMaximumBlockCount(5000)
@@ -342,6 +352,116 @@ class Window(QMainWindow):
         dock.setWidget(widget)
         self.addDockWidget(area, dock)
 
+    def build_server_console(self, toolbar):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.addWidget(
+            QLabel(
+                "Commands run on the connected server in the selected case, with OpenFOAM initialized."
+            )
+        )
+        self.server_output = QPlainTextEdit()
+        self.server_output.setReadOnly(True)
+        self.server_output.setMaximumBlockCount(5000)
+        layout.addWidget(self.server_output, 1)
+        row = QHBoxLayout()
+        self.server_command = QLineEdit()
+        self.server_command.setPlaceholderText("Shell command, for example pwd or foamListTimes")
+        self.server_command.returnPressed.connect(self.send_server_command)
+        row.addWidget(self.server_command, 1)
+        send = QPushButton("Run on server")
+        send.clicked.connect(self.send_server_command)
+        row.addWidget(send)
+        layout.addLayout(row)
+        index = self.tabs.addTab(page, "Server console")
+        self.tabs.setTabVisible(index, False)
+        action = self.action(
+            toolbar, "Server console", lambda checked: self.tabs.setTabVisible(index, checked)
+        )
+        action.setCheckable(True)
+
+    def send_server_command(self):
+        command = self.server_command.text().strip()
+        if not self.case or not command:
+            self.report_error("Select a case and enter a server command")
+            return
+        self.request(
+            "start_job",
+            case=self.case,
+            operation="custom",
+            arguments=["bash", "-c", command],
+            request_id=str(uuid.uuid4()),
+        )
+        self.server_command.clear()
+
+    def may_discard_mesh(self):
+        if not self.mesh_editor.dirty:
+            return True
+        return (
+            QMessageBox.question(self, "Unsaved mesh settings", "Discard unsaved mesh settings?")
+            == QMessageBox.StandardButton.Yes
+        )
+
+    def refresh_tree(self):
+        if not self.case or self.tree_pending:
+            return
+        if self.info and self.info.get("mesh_editor"):
+            self.tree_pending = True
+            self.request("file_snapshot", case=self.case, known_revision=self.tree_revision)
+        else:
+            self.request("files", case=self.case)
+
+    def case_menu(self, position):
+        item = self.files.itemAt(position)
+        value = item.data(0, Qt.ItemDataRole.UserRole) if item else None
+        if not value or value[2] or PurePosixPath(value[1]).name.lower() != "allclean":
+            return
+        menu = QMenu(self)
+        clear = menu.addAction("Clear case")
+        if menu.exec(self.files.viewport().mapToGlobal(position)) == clear:
+            if value[0] != self.case:
+                if not self.may_discard():
+                    return
+                self.select_case(value[0])
+                self.refresh()
+            if (
+                QMessageBox.question(
+                    self,
+                    "Clear case",
+                    "Run Allclean? This removes generated case data according to the server script.",
+                )
+                == QMessageBox.StandardButton.Yes
+            ):
+                self.request(
+                    "start_job",
+                    case=self.case,
+                    operation="clear",
+                    arguments=[value[1]],
+                    request_id=str(uuid.uuid4()),
+                )
+
+    def preview_mesh(self):
+        if not self.case:
+            self.report_error("Select a case to inspect its generated mesh")
+            return
+        if self.info and not self.info.get("mesh_editor"):
+            self.report_error(
+                "Reconnect after server jobs finish to enable the updated mesh preview"
+            )
+            return
+        if self.mesh_editor.dirty:
+            self.report_error("Save mesh settings before exporting the generated mesh")
+            return
+        self.preview_job_request = str(uuid.uuid4())
+        self.request(
+            "start_job",
+            case=self.case,
+            operation="export",
+            request_id=self.preview_job_request,
+            surface_only=False,
+            mesh_only=True,
+        )
+
     def log(self, text):
         self.console.moveCursor(self.console.textCursor().MoveOperation.End)
         self.console.insertPlainText(text)
@@ -354,6 +474,7 @@ class Window(QMainWindow):
     def report_error(self, message):
         self.pending_jobs.clear()
         self.data_polling = False
+        self.tree_pending = False
         if message.startswith("tail_file:"):
             self.data_file = None
         if message.startswith("install:"):
@@ -435,6 +556,7 @@ class Window(QMainWindow):
     def update_server_info(self, info):
         self.info = info
         foam = info["openfoam"]
+        self.install_action.setVisible(not foam.get("found", False))
         description = f"OpenFOAM {foam.get('version')}" if foam.get("found") else "OpenFOAM missing"
         version = info.get("agent_version", "0.1.0")
         self.statusBar().showMessage(
@@ -451,6 +573,7 @@ class Window(QMainWindow):
         if self.info or self.statusBar().currentMessage().startswith("Connecting"):
             self.statusBar().showMessage("Disconnected · remote jobs continue running")
         self.info = None
+        self.install_action.setVisible(False)
         self.install_in_progress = False
         self.install_requested = False
 
@@ -517,6 +640,8 @@ class Window(QMainWindow):
             self.request("create_case", name=name, source=source, tutorial=tutorial)
 
     def may_discard(self):
+        if not self.may_discard_mesh():
+            return False
         if not self.editor.document().isModified():
             return True
         return (
@@ -534,8 +659,7 @@ class Window(QMainWindow):
             return
         if case != self.case:
             self.select_case(case)
-            self.request("files", case=case)
-            self.request("jobs", case=case)
+            self.refresh()
         if read:
             self.request("read_file", case=case, path=path)
 
@@ -561,6 +685,16 @@ class Window(QMainWindow):
 
     def select_case(self, case):
         self.case = case
+        self.tree_revision = None
+        self.tree_pending = False
+        self.mesh_export_job = None
+        self.pending_geometry = None
+        self.mesh_editor.reset()
+        self.viewer.close_renderer()
+        self.plotter = None
+        self.console.clear()
+        self.server_output.clear()
+        self.operations.clear()
         self.current_file = self.loading_path = self.file_revision = self.data_file = None
         self.data_polling = False
         self.current_job = self.residual_job = self.workflow_job = None
@@ -582,8 +716,10 @@ class Window(QMainWindow):
     def refresh(self):
         self.request("cases")
         if self.case:
-            self.request("files", case=self.case)
+            self.refresh_tree()
             self.request("jobs", case=self.case)
+            if self.info and self.info.get("mesh_editor"):
+                self.request("history", case=self.case)
 
     def show_file(self, data, path):
         self.current_file = path
@@ -644,8 +780,8 @@ class Window(QMainWindow):
         if not self.case:
             self.report_error("Select a case first")
             return
-        if self.editor.document().isModified():
-            self.report_error("Save your case-file edits before starting an operation")
+        if self.editor.document().isModified() or self.mesh_editor.dirty:
+            self.report_error("Save your case-file and mesh edits before starting an operation")
             return
         operation = self.operation.currentText()
         arguments = None
@@ -719,6 +855,10 @@ class Window(QMainWindow):
     def poll(self):
         if not self.info:
             return
+        self.tree_tick += 1
+        if self.tree_tick % 6 == 0:
+            self.request("cases")
+            self.refresh_tree()
         for identifier in dict.fromkeys((self.current_job, self.residual_job, self.workflow_job)):
             if identifier and identifier not in self.pending_jobs:
                 history = self.job_logs.setdefault(identifier, JobLog())
@@ -745,7 +885,7 @@ class Window(QMainWindow):
 
     def workspace_changed(self, name):
         self.tabs.setCurrentIndex(
-            {"Setup": 1, "Mesh": 0, "Run": 2, "Monitor": 2, "Results": 0, "Export": 0}.get(name, 0)
+            {"Setup": 1, "Mesh": 4, "Run": 2, "Monitor": 2, "Results": 0, "Export": 0}.get(name, 0)
         )
         operation = {
             "Mesh": "blockMesh",
@@ -755,6 +895,8 @@ class Window(QMainWindow):
         }.get(name)
         if operation:
             self.operation.setCurrentText(operation)
+        if name == "Mesh" and self.case and self.mesh_editor.state is None:
+            self.mesh_editor.reload()
 
     def selected_path(self):
         item = self.files.currentItem()
@@ -801,7 +943,7 @@ class Window(QMainWindow):
             )
             self.request("case_zip", case=self.case, local=local)
 
-    def view_remote(self):
+    def view_remote(self, checked=False, *, target="results"):
         path = self.selected_path()
         if not path or not self.can_view(path):
             self.report_error("Select a geometry or VTK file in the case browser")
@@ -814,11 +956,17 @@ class Window(QMainWindow):
             path=path,
             local=str(directory.joinpath(*PurePosixPath(path).parts)),
             view=True,
+            target=target,
         )
 
     def upload_geometry(self):
         if not self.case:
             self.report_error("Select a case first")
+            return
+        if self.info and not self.info.get("mesh_editor"):
+            self.report_error(
+                "Reconnect after server jobs finish to update the geometry and meshing agent"
+            )
             return
         local, _ = QFileDialog.getOpenFileName(
             self,
@@ -826,19 +974,28 @@ class Window(QMainWindow):
             filter="Geometry (*.stl *.obj *.ply *.vtk *.vtp);;All files (*)",
         )
         if local:
-            self.request(
-                "upload",
-                case=self.case,
-                path=f"{self.geometry_folder()}/{Path(local).name}",
-                local=local,
-            )
+            try:
+                from .geometry import read_geometry, write_geometry
+
+                mesh, names = read_geometry(local)
+                directory = Path(self.preview_cache.name) / str(uuid.uuid4())
+                directory.mkdir()
+                normalized = directory / (re.sub(r"\W", "_", Path(local).stem) + ".stl")
+                write_geometry(normalized, mesh, names)
+                remote = f"{self.geometry_folder()}/{normalized.name}"
+                self.pending_geometry = (str(normalized), remote)
+                self.request(
+                    "upload", case=self.case, path=remote, local=str(normalized), regions=names
+                )
+            except Exception as error:
+                self.report_error(f"Geometry upload failed: {error}")
 
     def geometry_folder(self):
         if "constant/triSurface" in self.case_paths and "constant/geometry" not in self.case_paths:
             return "constant/triSurface"
         return "constant/geometry"
 
-    def download_export(self):
+    def download_export(self, checked=False, *, target="results"):
         if self.case:
             directory = Path(self.preview_cache.name) / str(uuid.uuid4())
             directory.mkdir(parents=True)
@@ -848,6 +1005,7 @@ class Window(QMainWindow):
                 path="foamdesk-export.zip",
                 local=str(directory / "foamdesk-export.zip"),
                 view=True,
+                target=target,
             )
 
     def open_local(self):
@@ -859,46 +1017,32 @@ class Window(QMainWindow):
         if path:
             self.render(path)
 
-    def render(self, path):
+    def render(self, path, target="results"):
         try:
-            import pyvista as pv
-            from pyvistaqt import QtInteractor
-
-            dataset = pv.read(path)
-            if isinstance(dataset, pv.MultiBlock):
-                dataset = dataset.combine()
-            self.dataset = dataset
-            if self.plotter is None:
-                self.viewer_hint.hide()
-                self.plotter = QtInteractor(self.viewer)
-                self.viewer_layout.addWidget(self.plotter.interactor, 1)
-                self.plotter.set_background("#edf2f5")
-                self.plotter.add_axes()
-            self.color_field.blockSignals(True)
-            self.color_field.clear()
-            self.color_field.addItems(["Solid color", *dataset.array_names])
-            self.color_field.blockSignals(False)
-            self.color_changed("Solid color")
-            self.plotter.reset_camera()
-            self.tabs.setCurrentIndex(0)
-            paths = [path] if isinstance(path, str) else path
-            if all(Path(name).is_relative_to(self.preview_cache.name) for name in paths):
-                self.statusBar().showMessage("Remote preview · local copy cleared on close")
-            else:
-                self.statusBar().showMessage(str(path))
+            view = self.mesh_editor.view if target == "mesh" else self.viewer
+            if target == "mesh":
+                view.pick = None
+            view.load(path)
+            if target == "mesh":
+                volume = next(
+                    (
+                        i + 1
+                        for i, mesh in enumerate(view.datasets.values())
+                        if mesh.GetDataObjectType() == 4
+                    ),
+                    0,
+                )
+                view.surface.setCurrentIndex(volume)
+            self.plotter = self.viewer.plotter
+            self.tabs.setCurrentIndex(4 if target == "mesh" else 0)
+            self.statusBar().showMessage(
+                "Local VTK preview · temporary server downloads are cleared on close"
+            )
         except Exception as error:
             self.report_error(f"Visualization failed: {error}")
 
     def color_changed(self, name):
-        if self.plotter is None or not hasattr(self, "dataset"):
-            return
-        camera = self.plotter.camera_position
-        self.plotter.clear()
-        if name == "Solid color":
-            self.plotter.add_mesh(self.dataset, color="#8fb9ca")
-        else:
-            self.plotter.add_mesh(self.dataset, scalars=name, show_scalar_bar=True)
-        self.plotter.camera_position = camera
+        self.viewer.redraw()
 
     def plot_samples(self, plot, curves, series, *, symbols=False):
         for index, (name, samples) in enumerate(series.items()):
@@ -927,6 +1071,7 @@ class Window(QMainWindow):
             children.extend(node.child(i) for i in range(node.childCount()))
         selection = self.files.currentItem()
         selected = selection.data(0, Qt.ItemDataRole.UserRole) if selection else None
+        self.files.setUpdatesEnabled(False)
         root.takeChildren()
         folders = {"": root}
         style = self.style()
@@ -952,6 +1097,7 @@ class Window(QMainWindow):
                         self.files.setCurrentItem(node)
                 parent = node
         root.setExpanded(True)
+        self.files.setUpdatesEnabled(True)
         self.case_paths = {entry["path"] for entry in entries} | folders.keys()
         times = sorted((path for path in folders if TIME_FOLDER.fullmatch(path)), key=float)
         selected_time = self.result_time.currentData()
@@ -982,10 +1128,40 @@ class Window(QMainWindow):
         local_save = action == "case_zip" or (action == "download" and not request.get("view"))
         if request.get("case") and request["case"] != self.case and not local_save:
             return
-        if action in {"install", "configure"}:
+        if action == "file_snapshot":
+            self.tree_pending = False
+            self.tree_revision = data["revision"]
+            if data["entries"] is not None:
+                self.update_case_tree(self.case, data["entries"])
+        elif action == "history":
+            self.operations.clear()
+            for event in data:
+                self.operations.addItem(
+                    time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(event["time"]))
+                    + "  "
+                    + event["message"]
+                )
+            self.operations.scrollToBottom()
+        elif action in {"mesh_settings", "save_mesh_settings"}:
+            self.mesh_editor.load(data)
+            if self.pending_geometry:
+                self.mesh_editor.load_geometry(*self.pending_geometry)
+                self.pending_geometry = None
+                self.tabs.setCurrentIndex(4)
+            if action == "save_mesh_settings":
+                self.saved(
+                    "Saved blockMesh/snappyHexMesh dictionaries and initial-field boundary conditions on the server"
+                )
+                self.refresh()
+        elif action in {"install", "configure"}:
             self.install_in_progress = False
             self.update_server_info(data)
         elif action == "cases":
+            for index in range(self.files.topLevelItemCount() - 1, -1, -1):
+                if self.files.topLevelItem(index).text(0) not in data:
+                    self.files.takeTopLevelItem(index)
+            if self.case and self.case not in data:
+                self.select_case(None)
             existing = {
                 self.files.topLevelItem(i).text(0) for i in range(self.files.topLevelItemCount())
             }
@@ -1016,7 +1192,7 @@ class Window(QMainWindow):
         elif action == "save_file":
             location = f"{self.info['workspace']}/{self.case}/{request['path']}"
             backup = (
-                " (previous version saved as .foamdesk-backup)"
+                " (previous version saved under .foamdesk-backups)"
                 if request["expected_revision"] is not None
                 else ""
             )
@@ -1025,6 +1201,7 @@ class Window(QMainWindow):
                 self.file_revision = data["revision"]
                 if self.editor.toPlainText() == request["text"]:
                     self.editor.document().setModified(False)
+            self.refresh()
         elif action == "entry":
             if "value" in data:
                 self.entry_value.setText(data["value"])
@@ -1033,7 +1210,16 @@ class Window(QMainWindow):
                 self.saved(
                     f"Updated {request['key']} in server case file {self.info['workspace']}/{self.case}/{request['path']}"
                 )
+                self.refresh()
         elif action == "start_job":
+            if request.get("request_id") == self.preview_job_request:
+                self.mesh_export_job = data["id"]
+                self.preview_job_request = None
+            if (
+                request.get("operation") == "custom"
+                and request.get("arguments", [None])[0] == "bash"
+            ):
+                self.server_output.appendPlainText("$ " + request["arguments"][-1])
             self.workflow_job = data["id"]
             self.watch_job(data["id"], data["operation"])
             self.jobs.clear()
@@ -1041,6 +1227,8 @@ class Window(QMainWindow):
             item.setData(0, Qt.ItemDataRole.UserRole, data["id"])
             self.jobs.addTopLevelItem(item)
             self.request("jobs", case=self.case)
+            if self.info and self.info.get("mesh_editor"):
+                self.request("history", case=self.case)
         elif action == "jobs":
             self.jobs.clear()
             for record in data:
@@ -1070,6 +1258,8 @@ class Window(QMainWindow):
                 history.text.append(data["text"])
                 if identifier == self.current_job:
                     self.log(data["text"])
+                    if job["operation"] == "custom":
+                        self.server_output.insertPlainText(data["text"])
                 if job["operation"] in SOLVER_JOBS:
                     series = history.residuals.feed(data["text"])
                     if identifier == self.residual_job:
@@ -1082,7 +1272,20 @@ class Window(QMainWindow):
                 self.workflow_job = None
                 if job["status"] == "completed":
                     self.advance_operation(job)
-                self.request("files", case=self.case)
+                self.refresh()
+                if job["status"] == "completed":
+                    if job["operation"] == "clear":
+                        self.mesh_editor.reset()
+                        self.viewer.close_renderer()
+                        self.plotter = None
+                    if identifier == self.mesh_export_job:
+                        self.mesh_export_job = None
+                        self.download_export(target="mesh")
+                    elif (
+                        job["operation"] in {"blockMesh", "snappyHexMesh"}
+                        and self.mesh_editor.auto_view.isChecked()
+                    ):
+                        self.preview_mesh()
         elif action == "tail_file":
             self.data_polling = False
             if request["path"] != self.data_file or request["offset"] != self.data_offset:
@@ -1101,10 +1304,19 @@ class Window(QMainWindow):
                 f"Saved geometry on server at {self.info['workspace']}/{self.case}/{request['path']}"
             )
             self.refresh()
+            if request.get("regions") is not None:
+                self.request("mesh_settings", case=self.case)
         elif action == "download":
             path = Path(data)
             if not request.get("view"):
                 self.saved(f"Saved {request['path']} on this computer at {path}")
+            elif request.get("target") == "geometry":
+                if self.mesh_editor.state is None:
+                    self.pending_geometry = (str(path), request["path"])
+                    self.request("mesh_settings", case=self.case)
+                else:
+                    self.mesh_editor.load_geometry(str(path), request["path"])
+                self.tabs.setCurrentIndex(4)
             elif path.suffix == ".zip":
                 try:
                     with zipfile.ZipFile(path) as archive:
@@ -1122,7 +1334,10 @@ class Window(QMainWindow):
                         or sorted(path.parent.rglob("*.vtu"))
                     )
                     if candidates:
-                        self.render([str(candidate) for candidate in candidates])
+                        self.render(
+                            [str(candidate) for candidate in candidates],
+                            request.get("target", "results"),
+                        )
                     else:
                         self.report_error(
                             f"Export downloaded to {path.parent}, but has no supported VTK dataset"
@@ -1130,7 +1345,7 @@ class Window(QMainWindow):
                 except Exception as error:
                     self.report_error(str(error))
             elif path.suffix.lower() in VISUAL_TYPES:
-                self.render(str(path))
+                self.render(str(path), request.get("target", "results"))
         elif action == "install_log":
             self.saved(f"Saved server installation log on this computer at {data}")
         elif action == "case_zip":
@@ -1157,10 +1372,9 @@ class Window(QMainWindow):
             event.ignore()
             return
         self.timer.stop()
-        if self.plotter:
-            self.plotter.close()
-            self.plotter = None
-            self.dataset = None
+        self.viewer.close_renderer()
+        self.mesh_editor.reset()
+        self.plotter = None
         self.saved_connection.sync()
         try:
             self.preview_cache.cleanup()
