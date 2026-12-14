@@ -285,13 +285,15 @@ class Meshing:
                 None,
             )
             self.created.append(self.root / "system/meshQualityDict")
+        point_key = "locationInMesh" if self.service.uses_opencfd() else "insidePoint"
         self.service.save_file(
             self.case,
             SNAPPY,
             "FoamFile { format ascii; class dictionary; object snappyHexMeshDict; }\n"
             '#includeEtc "caseDicts/mesh/generation/snappyHexMeshDict.cfg"\n'
             "castellatedMesh true; snap true; addLayers false; mergeTolerance 1e-6;\n"
-            "geometry {}\ncastellatedMeshControls { refinementSurfaces {} refinementRegions {} insidePoint (0 0 0); }\n",
+            "geometry {}\ncastellatedMeshControls { refinementSurfaces {} refinementRegions {} "
+            f"{point_key} (0 0 0); }}\n",
             None,
         )
         self.created.append(self.root / SNAPPY)
@@ -314,10 +316,7 @@ class Meshing:
         """Keep grading and count substitutions in block lists with explicit tuples."""
         original = self.value(BLOCK, "blocks")
         try:
-            text = run_foam(
-                self.service.bashrc,
-                ["foamDictionary", str(self.root / BLOCK), "-entry", "blocks", "-value"],
-            )
+            text = self.service.dictionary(self.root / BLOCK, "-entry", "blocks", "-value")
             if '"' in text or "#" in text:
                 return updated
             raw = parse_value(text)
@@ -420,6 +419,7 @@ class Meshing:
             edits[BLOCK] = {"vertices": vertices, "blocks": blocks, "boundary": boundary}
         enabled = [surface for surface in settings["surfaces"] if surface.get("enabled")]
         if enabled or (self.root / SNAPPY).exists():
+            opencfd = self.service.uses_opencfd()
             if enabled:
                 self.ensure_snappy()
             geometry = self.value(SNAPPY, "geometry", {})
@@ -453,11 +453,11 @@ class Meshing:
                         for key, value in geometry.items()
                         if key == file.name or value.get("file") == file.name
                     ),
-                    name,
+                    file.name if opencfd else name,
                 )
                 old_name = geometry.get(key, {}).get("name", key)
                 geometry[key] = {
-                    "type": "triSurface",
+                    "type": "triSurfaceMesh" if opencfd else "triSurface",
                     "file": file.name,
                     "name": name,
                     "regions": {
@@ -484,7 +484,8 @@ class Meshing:
                     for region, target in surface.get("regions", {}).items()
                 }
                 refinement[name] = detail
-            controls["insidePoint"] = settings["inside_point"]
+            point_key = "locationInMesh" if opencfd else "insidePoint"
+            controls[point_key] = settings["inside_point"]
             edits[SNAPPY] = {"geometry": geometry, "castellatedMeshControls": controls}
         for field in settings["fields"]:
             boundaries = self.value(field["path"], "boundaryField")
@@ -524,14 +525,8 @@ class Meshing:
                 values = changes.copy()
                 if path == BLOCK and "blocks" in changes:
                     values["blocks"] = self.block_values_for_write(changes["blocks"])
-                run_foam(
-                    self.service.bashrc,
-                    [
-                        "foamDictionary",
-                        str(target),
-                        "-set",
-                        ", ".join(f"{key}={foam_text(value)}" for key, value in values.items()),
-                    ],
+                self.service.set_dictionary_entries(
+                    target, {key: foam_text(value) for key, value in values.items()}
                 )
                 prepared[path] = target.read_text()
         written = []

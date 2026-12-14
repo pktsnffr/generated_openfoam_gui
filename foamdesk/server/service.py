@@ -23,16 +23,21 @@ from .meshing import Meshing
 from .runtime import (
     ACTIVE_JOBS,
     PROTOCOL_VERSION,
+    RELEASE_NAMES,
     atomic_json,
     atomic_write,
+    bashrc_candidates,
+    configuration,
     environment,
     find_bashrc,
     foam_environment_scope,
     run_foam,
+    select_bashrc,
 )
 
 MAX_EDIT_BYTES = 2 * 1024 * 1024
 TUTORIAL = "incompressibleFluid/pitzDailySteady"
+OPENCFD_TUTORIAL = "incompressible/simpleFoam/pitzDaily"
 GEOMETRY_FOLDERS = ("constant/geometry", "constant/triSurface")
 OPERATIONS = {
     "blockMesh": ["blockMesh"],
@@ -100,8 +105,8 @@ class Service:
         self.histories = self.state / "history"
         self.histories.mkdir(exist_ok=True)
         self.config_path = self.state / "config.json"
-        self.config = json.loads(self.config_path.read_text()) if self.config_path.exists() else {}
-        self.bashrc = find_bashrc(self.config.get("bashrc"))
+        self.bashrc = find_bashrc(configuration(self.config_path).get("bashrc"))
+        self._family = (None, None)
 
     def case_path(self, name):
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", name):
@@ -258,13 +263,21 @@ class Service:
 
     def hello(self):
         # Installer configuration can change while the agent remains running.
-        if self.config_path.exists():
-            self.config = json.loads(self.config_path.read_text())
-        self.bashrc = find_bashrc(self.config.get("bashrc"))
-        try:
-            foam = environment(self.bashrc)
-        except (ValueError, subprocess.TimeoutExpired) as error:
-            foam = {"found": False, "error": str(error), "bashrc": self.bashrc}
+        config = configuration(self.config_path)
+        installations = []
+        missing = {"found": False}
+        for bashrc in bashrc_candidates(config.get("bashrc"), config.get("installations", [])):
+            try:
+                candidate = environment(bashrc)
+            except (ValueError, subprocess.TimeoutExpired) as error:
+                missing = {"found": False, "error": str(error), "bashrc": bashrc}
+                continue
+            if candidate["found"]:
+                installations.append(candidate)
+        foam = installations[0] if installations else missing
+        self.bashrc = foam.get("bashrc")
+        self._family = (self.bashrc, foam.get("family"))
+        plans = [installation_plan(release) for release in RELEASE_NAMES]
         return {
             "protocol": PROTOCOL_VERSION,
             "build": Path(__file__).resolve().parents[2].name,
@@ -273,7 +286,9 @@ class Service:
             "mesh_editor": True,
             "block_vertex_editing": True,
             "openfoam": foam,
-            "installation": installation_plan(),
+            "installation": plans[0],
+            "installation_choices": plans,
+            "openfoam_installations": installations,
             "workspace": str(self.cases),
             "install_log": str(self.state / "OpenFoamInstallLog.txt"),
         }
@@ -281,9 +296,8 @@ class Service:
     def configure(self, bashrc):
         candidate = Path(bashrc).expanduser().resolve()
         if not candidate.is_file() or not environment(str(candidate))["found"]:
-            raise ValueError("This bashrc does not initialize a working foamRun command")
-        self.config = {"bashrc": str(candidate)}
-        atomic_json(self.config_path, self.config)
+            raise ValueError("This bashrc does not initialize a working OpenFOAM installation")
+        select_bashrc(self.config_path, str(candidate))
         return self.hello()
 
     def list_cases(self):
@@ -311,7 +325,8 @@ class Service:
             raise ValueError("A case with that name already exists")
         if source == "tutorial":
             root = self.tutorial_root()
-            origin = (root / (tutorial or TUTORIAL)).resolve()
+            default = OPENCFD_TUTORIAL if self.uses_opencfd() else TUTORIAL
+            origin = (root / (tutorial or default)).resolve()
             if not origin.is_relative_to(root):
                 raise ValueError("Tutorial path escapes the installed tutorial directory")
         else:
@@ -402,12 +417,19 @@ class Service:
                 except ValueError:
                     return None
 
-            updates = []
+            updates = {}
             if value("numberOfSubdomains") != str(processes):
-                updates.append(f"numberOfSubdomains={processes}")
+                updates["numberOfSubdomains"] = str(processes)
             method = value("decomposer") or value("method")
             if method in {"simple", "hierarchical"}:
-                key = f"{method}/n" if value(method) is not None else f"{method}Coeffs/n"
+                key = next(
+                    (
+                        f"{group}/n"
+                        for group in (method, f"{method}Coeffs", "coeffs")
+                        if value(group) is not None
+                    ),
+                    f"{method}Coeffs/n",
+                )
                 divisions = re.fullmatch(
                     r"\(\s*([1-9]\d*)\s+([1-9]\d*)\s+([1-9]\d*)\s*\)", value(key) or ""
                 )
@@ -416,9 +438,9 @@ class Service:
                 previous = tuple(map(int, divisions.groups()))
                 grid = geometric_divisions(processes, previous)
                 if grid != previous:
-                    updates.append(f"{key}=({' '.join(map(str, grid))})")
+                    updates[key] = f"({' '.join(map(str, grid))})"
             if updates:
-                self.write_dictionary(case, relative, current, ["-set", ", ".join(updates)])
+                self.write_dictionary(case, relative, current, updates)
         else:
             self.save_file(
                 case,
@@ -461,8 +483,7 @@ class Service:
                 stream.write(content)
             if validate:
                 validate_delimiters(text)
-                # Foundation 14 preserves function entries unless -expand is requested.
-                run_foam(self.bashrc, ["foamDictionary", str(temporary)])
+                self.dictionary(temporary)
             if current is not None:
                 backup = self.backup_path(case, path)
                 backup.parent.mkdir(parents=True, exist_ok=True)
@@ -480,23 +501,39 @@ class Service:
             )
         file = self.file_path(case, path)
         if value is None:
-            return {
-                "value": run_foam(
-                    self.bashrc, ["foamDictionary", str(file), "-entry", key, "-value"]
-                ).strip()
-            }
+            return {"value": self.dictionary(file, "-entry", key, "-value").strip()}
         old = self.read_file(case, path)
         if old["revision"] != expected_revision:
             raise ValueError("File changed. Reload before setting an entry.")
-        return self.write_dictionary(case, path, old, ["-entry", key, "-set", value])
+        return self.write_dictionary(case, path, old, {key: value})
 
-    def write_dictionary(self, case, path, old, options):
+    def uses_opencfd(self):
+        if self._family[0] != self.bashrc:
+            self._family = (self.bashrc, environment(self.bashrc).get("family"))
+        return self._family[1] == "opencfd"
+
+    def dictionary(self, file, *options):
+        # Foundation preserves directives by default. OpenCFD expands them
+        # unless asked to preserve the original source during editor writes.
+        flags = ["-disableFunctionEntries"] if self.uses_opencfd() else []
+        return run_foam(self.bashrc, ["foamDictionary", str(file), *flags, *options])
+
+    def set_dictionary_entries(self, file, updates):
+        if len(updates) == 1 or self.uses_opencfd():
+            for key, value in updates.items():
+                self.dictionary(file, "-entry", key, "-set", value)
+        else:
+            self.dictionary(
+                file, "-set", ", ".join(f"{key}={value}" for key, value in updates.items())
+            )
+
+    def write_dictionary(self, case, path, old, updates):
         file = self.file_path(case, path)
         with tempfile.TemporaryDirectory(prefix=".foamdesk-", dir=file.parent) as directory:
             # foamDictionary writes the basename into FoamFile.object.
             temporary = Path(directory) / file.name
             temporary.write_text(old["text"])
-            run_foam(self.bashrc, ["foamDictionary", str(temporary), *options])
+            self.set_dictionary_entries(temporary, updates)
             return self.save_file(case, path, temporary.read_text(), old["revision"])
 
     def job_record(self, job):
@@ -546,6 +583,14 @@ class Service:
             raise ValueError("A job is already active for this case")
         self.relocate_backups(case)
         root = self.case_path(case)
+        # Validate the environment before persisting a job which cannot start.
+        foam = environment(self.bashrc)
+        if not foam["found"]:
+            raise ValueError("A working OpenFOAM installation is required")
+        if not (root / "system/controlDict").exists():
+            raise ValueError("The case has no controlDict")
+        opencfd = foam.get("family") == "opencfd"
+        self._family = (self.bashrc, foam.get("family"))
         job_cwd = root
         if operation == "clear":
             if not arguments or len(arguments) != 1:
@@ -562,21 +607,28 @@ class Service:
                 raise ValueError("Provide an executable and its arguments")
         else:
             arguments = list(OPERATIONS[operation])
+        if opencfd and operation in {"solve", "restart"}:
+            application = run_foam(
+                self.bashrc,
+                ["foamDictionary", "system/controlDict", "-entry", "application", "-value"],
+                cwd=root,
+            ).strip()
+            if not re.fullmatch(r"[A-Za-z0-9_][\w.+-]*", application):
+                raise ValueError("Set an OpenCFD solver in system/controlDict under application")
+            arguments = [application]
+        elif opencfd and operation == "postprocess":
+            arguments[0] = "postProcess"
+        elif opencfd and operation == "export":
+            arguments = ["foamToVTK", "-latestTime"]
         if mesh_only:
             if operation != "export":
                 raise ValueError("Mesh-only output requires the export operation")
-            arguments = [
-                "foamToVTK",
-                "-constant",
-                "-noZero",
-                "-time",
-                "0",
-                "-fields",
-                "()",
-                "-noFunctionObjects",
-                "-polyhedra",
-                "polyhedra",
-            ]
+            arguments = ["foamToVTK", "-constant", "-noZero", "-time", "0"]
+            arguments += (
+                ["-no-fields", "-no-lagrangian"]
+                if opencfd
+                else ["-fields", "()", "-noFunctionObjects", "-polyhedra", "polyhedra"]
+            )
         if operation in {"export", "postprocess"} and not mesh_only:
             if fields:
                 if not all(
@@ -585,15 +637,10 @@ class Service:
                     raise ValueError("Result fields must be field names separated by spaces")
                 arguments += ["-fields", "(" + " ".join(fields) + ")"]
             if surface_only and operation == "export":
-                arguments.append("-noInternal")
+                arguments.append("-no-internal" if opencfd else "-noInternal")
         count = 1 if processes is None else int(processes)
         if not 1 <= count <= 256:
             raise ValueError("CPU count must be between 1 and 256")
-        # Validate the environment before persisting a job which cannot start.
-        if not environment(self.bashrc)["found"]:
-            raise ValueError("A working OpenFOAM installation is required")
-        if not (root / "system/controlDict").exists():
-            raise ValueError("The case has no controlDict")
         if operation in {"postprocess", "export"} and result_time is not None and not mesh_only:
             if (
                 not re.fullmatch(r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", result_time)
@@ -608,17 +655,11 @@ class Service:
             path.is_dir() and re.fullmatch(r"processors?\d+(?:_\d+-\d+)?", path.name)
             for path in root.glob("processor*")
         ):
+            mesh_times = ["-constant", "-noZero", "-time", "0"]
             before.append(
-                [
-                    "reconstructPar",
-                    "-constant",
-                    "-noZero",
-                    "-time",
-                    "0",
-                    "-noFields",
-                    "-noLagrangian",
-                    "-noSets",
-                ]
+                ["reconstructParMesh", *mesh_times]
+                if opencfd
+                else ["reconstructPar", *mesh_times, "-noFields", "-noLagrangian", "-noSets"]
             )
         if operation == "decompose" and processes is not None:
             if count < 2:

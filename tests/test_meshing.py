@@ -6,7 +6,7 @@ import uuid
 
 import pytest
 
-from foamdesk.client.geometry import read_geometry, write_geometry
+from foamdesk.client.geometry import SurfaceTopology, read_geometry, write_geometry
 from foamdesk.server.meshing import Meshing, foam_text, parse_value
 from foamdesk.server.service import Service
 
@@ -33,6 +33,17 @@ def test_named_stl_regions_round_trip(tmp_path):
     assert regions == names
     assert loaded.n_cells == 12
     assert set(loaded.cell_data["RegionId"]) == set(range(6))
+    topology = SurfaceTopology(loaded)
+    # A cube has eight unique vertex IDs across the six separate STL solids.
+    assert len(topology.points) == 8
+    cells, vertices, rim = topology.patch(0)
+    assert len(cells) == 2
+    assert len(vertices) == len(rim) == 4
+    np.testing.assert_array_equal(vertices, np.unique(rim))
+    # Both triangles share the diagonal, which is not on the rim.
+    assert np.all(
+        np.linalg.norm(topology.points[rim[:, 1]] - topology.points[rim[:, 0]], axis=1) == 1
+    )
 
 
 def test_tree_snapshot_has_no_entry_cap_and_tracks_deletions(tmp_path):

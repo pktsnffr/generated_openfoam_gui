@@ -3,9 +3,9 @@
 This is intended to be a GUI for remote openfoam instances.
 
 FoamDesk is a working Python/PySide6 prototype with an SSH-deployed Python agent.
-It targets **OpenFOAM Foundation 14**, the stable Foundation release published on
-14 July 2026, including its available package patches. The client runs on a local
-desktop and the agent runs under the SSH account on a Linux server.
+It supports **OpenFOAM 14 (Foundation)** and **OpenFOAM v2606 (OpenCFD)**.
+The client runs on a local desktop and the agent runs under the SSH account on
+a Linux server.
 
 ## Run the client
 
@@ -52,24 +52,29 @@ when its job queue is idle. If work is queued or running, the client connects
 to the current agent and reports the deferred update. Reconnect after the jobs
 finish to apply it. The connection status displays the agent version.
 
-If OpenFOAM is absent or differs from the target release, the desktop offers to
-install Foundation 14. The server installer determines the installation method.
-The **Install OpenFOAM 14** ribbon button appears only after the server reports
-that no working OpenFOAM installation was found. Installation and environment
-configuration run entirely in the server payload.
+Open **OpenFOAM installations** to see the active installation and available
+releases on the server. Choose **Install selected** with OpenFOAM 14 or v2606.
+The first working installation becomes active. If one is already active,
+installing another release keeps that selection. To switch, select the desired
+installed release and click **Use selected**. The server remembers this choice
+across connections. Use **Enter bashrc path** for an installation in a custom
+location. The **Install OpenFOAM** ribbon shortcut appears when the server has
+no working installation.
 
-| Remote OS | Installation |
-| --- | --- |
-| Ubuntu 22.04, 24.04, 26.04 | Signed Foundation `openfoam14` apt packages |
-| Debian and other Ubuntu releases | Apt build prerequisites, then a user-owned Foundation 14 source build |
-| Other Linux distributions | Configure an existing installation using **OpenFOAM path** |
+| Remote OS | OpenFOAM 14 | OpenFOAM v2606 |
+| --- | --- | --- |
+| Ubuntu 22.04, 24.04, 26.04 | Signed Foundation apt packages | Signed OpenCFD apt packages |
+| Debian 12, 13 | Foundation source build | Signed OpenCFD apt packages |
+| Other Debian and Ubuntu releases | Foundation source build | Configure an existing installation |
+| Other Linux distributions | Configure an existing installation | Configure an existing installation |
 
 Source builds use the official Foundation `OpenFOAM-14` and `ThirdParty-14`
 repositories and two build workers. They can take hours and several GB.
-Both installation paths initialize the environment and run `foamRun -help`
-before recording the configured `etc/bashrc` path. The agent sources this
-environment for each operation, including the Foundation's recommended
-`HWLOC_COMPONENTS=-gl` setting.
+The installer validates the selected environment with `foamRun -help` for
+Foundation or `blockMesh -help` for OpenCFD. The agent starts subsequent jobs
+with the selected `etc/bashrc`. Use tutorials and case dictionaries for that
+edition. OpenCFD runs the solver named by `application` in `system/controlDict`
+and places uploaded STL files in `constant/triSurface`.
 
 Sudo prompts appear as password dialogs in the desktop. Authentication travels
 over the existing SSH session through stdin. It is excluded from command
@@ -79,17 +84,15 @@ failure diagnostics. **Save install log** downloads that file. The installer
 also works directly on a server and prompts before proceeding.
 
 ```sh
-python -m foamdesk.server.installer --state ~/.local/share/foamdesk
+python -m foamdesk.server.installer --state ~/.local/share/foamdesk --release v2606
 ```
 
 The remote account needs package-installation privileges for prerequisites and
-network access to the OS repositories, `dl.openfoam.org`, GitHub and PyPI as
-appropriate. The installer downloads the Foundation signing key over HTTPS and
-checks its fingerprint before registering it for this repository. The Ubuntu
-package source uses the Foundation's documented HTTP URL because the package
-archive redirects to HTTP. APT verifies signed repository metadata and package
-checksums. Retrying from an updated client replaces FoamDesk's previous source
-entry automatically.
+network access to OS and vendor package repositories as appropriate. The
+installer fetches each vendor's signing key over HTTPS and verifies its
+fingerprint. APT verifies the signed package metadata and checksums. The
+Foundation package source uses its documented HTTP URL for the package redirect.
+OpenCFD v2606 uses its own HTTPS repository and adds the tutorials package.
 
 ## Prepare, run and inspect a case
 
@@ -175,18 +178,23 @@ boundary dictionary, including values and arbitrary OpenFOAM condition types.
 **Move picked face to selected patch** changes loop membership graphically.
 Shared block faces still require compatible subdivisions and grading.
 
-**Upload geometry** accepts STL, OBJ, PLY and supported VTK surfaces, triangulates
-them locally and uploads a named ASCII STL into the case. The server registers
-it in `snappyHexMeshDict`, creates the standard meshing/quality configuration if
-needed, and initializes new region conditions from a wall patch in the tutorial.
-Review those conditions before solving. The geometry opens in the mesh preview
-alongside the background block boundaries. Existing ASCII STL solid names are
-retained; other inputs are grouped at sharp edges and disconnected components.
-Use **Geometry regions** to rename boundaries and set their mesh types. Rectangle
-selection can assign a subset of triangles to a new STL region. This writes the
-updated geometry to the server; save the mesh settings afterward to register the
-new region and its field conditions. Shapes do not determine physical inlet,
-outlet or wall conditions automatically.
+In **Meshing → STL patches**, use **Inspect local STL** to browse a binary or ASCII
+STL without a connection. **Upload geometry** also accepts OBJ, PLY and supported
+VTK surfaces. It uploads a named STL, registers it in `snappyHexMeshDict`, and
+shows it inside the case's background blocks. Existing named solids are kept.
+Other surfaces are grouped at sharp edges and disconnected components.
+
+Select a patch in the table or click it in the 3D view. The table lists its unique
+vertex IDs and coordinates. Set the filter to **Patch rim vertices** to show only
+the vertices on the patch's outer and inner edges. A closed patch has no rim.
+Select rows to highlight and label them. Turn on **Pick vertices in 3D** to select
+the corresponding row by clicking a marker. The **All STL vertices** filter
+lists the whole surface, including vertices shared by multiple patches.
+
+For a case surface, edit **Boundary name** and **Mesh type** in the patch table.
+**Create patch from triangle selection** lets you press R, drag over the
+triangles and assign them a new patch name. Save mesh settings afterward to
+register the patch. Review the copied initial conditions before solving.
 
 Set surface refinement levels and a point inside the fluid region, in metres,
 then **Save mesh settings to server**. This saves blockMesh/snappyHexMesh entries
@@ -200,8 +208,8 @@ This editor provides polygon and triangle selection rather than a CAD modeller.
 
 **View generated cells** exports the complete mesh from `constant`, without
 solution fields, downloads its compressed output and opens it in the meshing
-workspace. For a parallel mesh, it first reconstructs the constant mesh with
-Foundation 14 `reconstructPar -noFields`. The optional checkbox
+workspace. For a parallel mesh, it first reconstructs the constant mesh using
+the selected edition's reconstruction utility. The optional checkbox
 under **Mesh controls** does this after meshing completes. The preview reports
 cell/element and node counts and initially selects the volume dataset. Native
 polyhedral cells are retained in VTK so counts are not inflated by splitting
@@ -319,9 +327,11 @@ absent. Unit checks cover conflicting edits, arbitrary configuration round trips
 path boundaries, duplicate requests, monitoring replay and installation failure
 logging.
 
-Release and installation references are maintained by the Foundation.
+Release and installation references are maintained by the respective projects.
 [Download OpenFOAM](https://openfoam.org/download/)
 [Ubuntu installation](https://openfoam.org/download/14-ubuntu/)
+[OpenCFD v2606 release](https://www.openfoam.com/news/main-news/openfoam-v2606)
+[OpenCFD Linux installation](https://www.openfoam.com/download/openfoam-installation-on-linux)
 [OpenFOAM 14 case geometry](https://doc.cfd.direct/openfoam/user-guide-v14/snappyhexmesh)
 [OpenFOAM 14 parallel workflow](https://doc.cfd.direct/openfoam/user-guide-v14/running-applications-parallel)
 

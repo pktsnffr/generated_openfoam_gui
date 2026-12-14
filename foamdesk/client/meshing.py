@@ -9,7 +9,9 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
+    QFileDialog,
     QGridLayout,
+    QHBoxLayout,
     QInputDialog,
     QLabel,
     QLineEdit,
@@ -25,6 +27,7 @@ from PySide6.QtWidgets import (
 from foamdesk.server.meshing import HEX_FACES, WORD, foam_text, parse_value
 
 from .geometry import read_geometry, write_geometry
+from .surface_browser import SURFACE_ACTOR, VERTEX_ACTOR, SurfaceBrowser
 from .viewport import Viewport
 
 
@@ -99,15 +102,26 @@ class MeshEditor(QWidget):
         self.patches.itemSelectionChanged.connect(self.patch_selected)
         self.fields = table(["Field", "Boundary dictionary (OpenFOAM syntax)"])
         self.surfaces = table(["Use", "Surface name", "File", "Min level", "Max level"])
-        self.regions = table(["Geometry region", "Boundary name", "Mesh type"])
+        self.regions = table(["STL patch", "Boundary name", "Mesh type"])
         self.regions.itemSelectionChanged.connect(self.region_selected)
+        self.surface_browser = SurfaceBrowser(
+            self.regions, self.inspect_stl, self.start_region_selection
+        )
+        self.template = QComboBox()
+        self.template_row = QWidget()
+        conditions = QHBoxLayout(self.template_row)
+        conditions.setContentsMargins(0, 0, 0, 0)
+        conditions.addWidget(QLabel("Copy initial conditions from"))
+        conditions.addWidget(self.template, 1)
+        self.surface_browser.layout().insertWidget(2, self.template_row)
+        self.template_row.hide()
         for title, widget in [
             ("Block cells", self.blocks),
             ("Vertices", self.vertices),
             ("Boundary loops", self.patches),
+            ("STL patches", self.surface_browser),
             ("Field conditions", self.fields),
             ("snappyHexMesh surfaces", self.surfaces),
-            ("Geometry regions", self.regions),
         ]:
             page = QWidget()
             box = QVBoxLayout(page)
@@ -158,20 +172,8 @@ class MeshEditor(QWidget):
                 apply = QPushButton("Apply condition to selected field")
                 apply.clicked.connect(self.apply_condition)
                 box.addWidget(apply)
-            if widget == self.regions:
-                self.template = QComboBox()
-                box.addWidget(
-                    QLabel("Initial conditions for new regions are copied from this patch:")
-                )
-                box.addWidget(self.template)
-                button = QPushButton("Assign rectangle-selected triangles to a new region")
-                button.clicked.connect(self.start_region_selection)
-                box.addWidget(button)
-                box.addWidget(
-                    QLabel(
-                        "Pick a surface to select its region. Rectangle selection: press R, drag, then R."
-                    )
-                )
+            if widget == self.surface_browser:
+                self.surface_page = page
             self.pages.addTab(page, title)
         self.inside = QLineEdit("0 0 0")
         self.inside.setPlaceholderText("Fluid point x y z, in metres")
@@ -193,6 +195,8 @@ class MeshEditor(QWidget):
         self.view.mesh_context = True
         self.view.pick = self.picked
         self.view.overlay = self.draw_topology_overlay
+        self.surface_browser.overlay_changed.connect(self.refresh_surface_overlay)
+        self.surface_browser.vertices_changed.connect(self.refresh_surface_vertices)
         self.pages.currentChanged.connect(self.update_picking)
         split.addWidget(self.view)
         split.setSizes([430, 800])
@@ -222,6 +226,8 @@ class MeshEditor(QWidget):
         self.field_patch = None
         self.selected_face = None
         self.preview_points = None
+        self.template_row.hide()
+        self.surface_browser.set_surface(None, editable=False)
         self.pick_corners.setChecked(False)
         for widget in (
             self.blocks,
@@ -293,6 +299,7 @@ class MeshEditor(QWidget):
                     for name in self.region_names
                 ],
             )
+            readonly(self.regions, (0,))
         self.patches.blockSignals(False)
         self.regions.blockSignals(False)
         self.dirty = False
@@ -354,19 +361,28 @@ class MeshEditor(QWidget):
         editing_corners = self.pages.currentIndex() == 0 and self.pick_corners.isChecked()
         self.view.pick_actor = "block-vertices" if vertices_page or editing_corners else None
         self.corner.setEnabled(editing_corners and self.selected_block() is not None)
-        if (
+        if self.geometry is not None and self.pages.currentWidget() is self.surface_page:
+            self.view.pick_actor = self.surface_pick_actor()
+            if SURFACE_ACTOR not in self.view.datasets:
+                self.preview(reset_camera=False)
+            else:
+                self.show_full_surface()
+                self.view.redraw()
+        elif (
             self.state
             and self.view.datasets
             and self.view.pick_actor
             and not self.has_topology_preview()
         ):
             self.preview(reset_camera=False)
-        elif self.has_topology_preview():
+        elif self.has_topology_preview() or SURFACE_ACTOR in self.view.datasets:
             self.view.redraw()
         if editing_corners:
             self.block_selected()
 
     def draw_topology_overlay(self):
+        if self.surface_preview_active():
+            self.surface_browser.draw_overlay(self.view.plotter)
         if not self.has_topology_preview():
             return
         import numpy as np
@@ -384,6 +400,33 @@ class MeshEditor(QWidget):
                 reset_camera=False,
             )
         self.draw_topology_selection()
+
+    def surface_preview_active(self):
+        return (
+            self.geometry is not None
+            and self.pages.currentWidget() is self.surface_page
+            and SURFACE_ACTOR in self.view.datasets
+        )
+
+    def surface_pick_actor(self):
+        return VERTEX_ACTOR if self.surface_browser.pick_vertices.isChecked() else SURFACE_ACTOR
+
+    def show_full_surface(self):
+        with QSignalBlocker(self.view.surface), QSignalBlocker(self.view.filter):
+            self.view.surface.setCurrentIndex(0)
+            self.view.filter.setCurrentIndex(0)
+
+    def refresh_surface_overlay(self):
+        if self.view.plotter and self.view.pick and self.surface_preview_active():
+            self.view.pick_actor = self.surface_pick_actor()
+            self.surface_browser.draw_overlay(self.view.plotter)
+            self.view.update_picker()
+            self.view.plotter.render()
+
+    def refresh_surface_vertices(self):
+        if self.view.plotter and self.surface_preview_active():
+            self.surface_browser.draw_vertices(self.view.plotter)
+            self.view.plotter.render()
 
     def draw_topology_selection(self):
         import pyvista as pv
@@ -503,10 +546,11 @@ class MeshEditor(QWidget):
                 self.highlight("patch_index", row)
 
     def region_selected(self):
-        row = self.regions.currentRow()
-        if self.state and 0 <= row < self.regions.rowCount():
+        selected = self.regions.selectionModel().selectedRows()
+        row = selected[0].row() if selected else -1
+        self.surface_browser.select_patch(row)
+        if self.state and self.geometry_path and row >= 0:
             self.show_fields(self.text(self.regions, row, 1), self.template.currentText())
-            self.highlight("RegionId", row)
 
     def collect(self):
         if not self.state:
@@ -543,7 +587,7 @@ class MeshEditor(QWidget):
                 }
         data["region_types"] = {
             self.text(self.regions, row, 1): self.text(self.regions, row, 2)
-            for row in range(self.regions.rowCount())
+            for row in range(self.regions.rowCount() if self.geometry_path else 0)
         }
         data["inside_point"] = [float(n) for n in self.inside.text().split()]
         if len(data["inside_point"]) != 3:
@@ -570,13 +614,17 @@ class MeshEditor(QWidget):
             self.window.report_error(str(error))
 
     def preview(self, checked=False, *, reset_camera=True):
-        if not self.state:
+        if not self.state and self.geometry is None:
             return
         try:
             import numpy as np
             import pyvista as pv
 
-            data = self.collect()
+            data = (
+                self.collect()
+                if self.state
+                else {"vertices": [], "scale": [1, 1, 1], "patches": [], "blocks": []}
+            )
             pieces = pv.MultiBlock()
             self.preview_points = np.asarray(data["vertices"]).reshape(-1, 3) * data["scale"]
             self.face_lookup = []
@@ -606,9 +654,12 @@ class MeshEditor(QWidget):
                 pieces["blockMesh vertices"] = pv.PolyData(self.preview_points)
             if self.geometry is not None:
                 self.geometry.cell_data["patch_index"] = np.full(self.geometry.n_cells, -1)
-                pieces["Uploaded geometry"] = self.geometry
+                pieces[SURFACE_ACTOR] = self.geometry
             if pieces.n_blocks:
                 self.view.pick = self.picked
+                if self.geometry is not None and self.pages.currentWidget() is self.surface_page:
+                    self.view.pick_actor = self.surface_pick_actor()
+                    self.show_full_surface()
                 self.view.load(pieces, reset_camera=reset_camera)
                 self.view.style.setCurrentText("Surface with edges")
         except (ValueError, IndexError) as error:
@@ -622,6 +673,9 @@ class MeshEditor(QWidget):
         import pyvista as pv
 
         mesh = pv.wrap(mesh)
+        if "stl_vertex_id" in mesh.cell_data:
+            self.surface_browser.pick_vertex(int(mesh.cell_data["stl_vertex_id"][cell]))
+            return
         if "vertex_id" in mesh.cell_data:
             self.pick_vertex(int(mesh.cell_data["vertex_id"][cell]))
             return
@@ -634,14 +688,14 @@ class MeshEditor(QWidget):
             self.selected_face = (
                 self.face_lookup[int(indices[cell])] if indices is not None else None
             )
-        else:
+        elif "RegionId" in mesh.cell_data:
+            self.pages.setCurrentWidget(self.surface_page)
             self.regions.selectRow(int(mesh.cell_data["RegionId"][cell]))
 
     def highlight(self, array, value):
         if self.view.plotter and self.view.datasets:
             self.view.plotter.remove_actor("selection")
-            dataset = "blockMesh boundary loops" if array == "patch_index" else "Uploaded geometry"
-            mesh = self.view.datasets.get(dataset)
+            mesh = self.view.datasets.get("blockMesh boundary loops")
             if mesh is not None and array in mesh.cell_data:
                 self.view.plotter.add_mesh(
                     mesh.extract_cells(mesh.cell_data[array] == value),
@@ -674,6 +728,11 @@ class MeshEditor(QWidget):
         else:
             self.window.report_error("Select a geometry file in the case tree")
 
+    def inspect_stl(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Inspect STL", filter="STL (*.stl)")
+        if path:
+            self.load_geometry(path, None)
+
     def load_geometry(self, path, remote_path, geometry=None):
         try:
             self.geometry, self.region_names = read_geometry(path) if geometry is None else geometry
@@ -692,20 +751,29 @@ class MeshEditor(QWidget):
                     for name in self.region_names
                 ],
             )
-            readonly(self.regions, (0,))
+            editable = bool(self.state and remote_path)
+            readonly(self.regions, (0,) if editable else (0, 1, 2))
+            self.template_row.setVisible(editable)
+            self.surface_browser.set_surface(self.geometry, editable=editable)
+            with QSignalBlocker(self.pages), QSignalBlocker(self.regions):
+                self.pages.setCurrentWidget(self.surface_page)
+                self.regions.selectRow(0)
+            self.surface_browser.select_patch(0)
             self.preview()
         except Exception as error:
             self.window.report_error(f"Geometry failed: {error}")
 
     def start_region_selection(self):
-        if self.geometry is None:
+        if self.geometry is None or not self.geometry_path:
             self.window.report_error("Open uploaded geometry in this workspace first")
             return
         self.view.pick = None
         self.view.load(self.geometry)
         self.view.plotter.disable_picking()
         self.view.plotter.enable_cell_picking(
-            callback=self.assign_region, through=False, show_message=True
+            callback=self.assign_region,
+            through=False,
+            show_message="Press R, drag over the triangles, then release to create a patch.",
         )
 
     def assign_region(self, selection):
@@ -738,6 +806,12 @@ class MeshEditor(QWidget):
         self.geometry.cell_data["RegionId"] = remapped
         self.region_names = [self.region_names[index] for index in active]
         populate(self.regions, [rows[index] for index in active])
+        readonly(self.regions, (0,))
+        self.surface_browser.set_surface(self.geometry, editable=True)
+        row = self.region_names.index(name)
+        with QSignalBlocker(self.regions):
+            self.regions.selectRow(row)
+        self.surface_browser.select_patch(row)
         self.view.pick = self.picked
         self.changed()
         # Region assignment changes the STL solids and is uploaded before dictionary changes.

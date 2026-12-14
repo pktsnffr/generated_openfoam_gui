@@ -1,11 +1,19 @@
 """Triangulated geometry with named, selectable STL regions."""
 
 import re
+import struct
 import warnings
 from pathlib import Path
 
-SOLID = re.compile(r"^solid\s+([^\n]+)\n(.*?)^endsolid[^\n]*", re.M | re.S)
-VERTEX = re.compile(r"\bvertex\s+(\S+\s+\S+\s+\S+)")
+SOLID = re.compile(
+    r"^[ \t]*solid\b[ \t]*([^\n]*)\n(.*?)^[ \t]*endsolid\b[^\n]*", re.M | re.S | re.I
+)
+VERTEX = re.compile(r"\bvertex\s+(\S+\s+\S+\s+\S+)", re.I)
+
+
+def surface_name(label):
+    name = re.sub(r"[^a-zA-Z0-9_.-]", "_", label.strip()) or "surface"
+    return name if name[0].isalpha() or name.startswith("_") else f"surface_{name}"
 
 
 def read_geometry(path):
@@ -15,10 +23,16 @@ def read_geometry(path):
     path = Path(path)
     # ASCII STL solid names are the region identifiers consumed by snappyHexMesh.
     with path.open("rb") as stream:
-        ascii_stl = stream.read(5).lower() == b"solid"
+        header = stream.read(84)
+    binary_stl = (
+        len(header) == 84
+        and path.stat().st_size == 84 + 50 * struct.unpack_from("<I", header, 80)[0]
+    )
+    ascii_stl = not binary_stl and header.lstrip().lower().startswith(b"solid")
     text = path.read_text(errors="ignore") if path.suffix.lower() == ".stl" and ascii_stl else ""
     points, labels, names = [], [], []
-    for index, solid in enumerate(SOLID.finditer(text)):
+    used = set()
+    for solid in SOLID.finditer(text):
         name, body = solid.groups()
         vertices = VERTEX.findall(body)
         if len(vertices) % 3:
@@ -30,16 +44,22 @@ def read_geometry(path):
                 coordinates = np.fromstring(" ".join(vertices), sep=" ")
         except (ValueError, DeprecationWarning):
             raise ValueError("An STL region contains invalid vertex coordinates") from None
-        if coordinates.size != 3 * len(vertices):
+        if coordinates.size != 3 * len(vertices) or not np.isfinite(coordinates).all():
             raise ValueError("An STL region contains invalid vertex coordinates")
+        if not len(coordinates):
+            continue
         points.append(coordinates.reshape(-1, 3))
-        labels.append(np.full(len(vertices) // 3, index))
-        name = re.sub(r"\W", "_", name.strip())
-        names.append(name if name and not name[0].isdigit() else f"surface_{name}")
+        labels.append(np.full(len(vertices) // 3, len(names)))
+        base = surface_name(name)
+        name = base
+        suffix = 2
+        while name in used:
+            name = f"{base}_{suffix}"
+            suffix += 1
+        names.append(name)
+        used.add(name)
     if names:
         points = np.concatenate(points)
-        if not len(points):
-            raise ValueError("The STL file contains no triangles")
         faces = np.column_stack(
             (np.full(len(points) // 3, 3), np.arange(len(points)).reshape(-1, 3))
         )
@@ -56,10 +76,34 @@ def read_geometry(path):
     if not isinstance(mesh, pv.PolyData):
         mesh = mesh.extract_surface()
     mesh = mesh.triangulate().clean()
+    if not mesh.n_faces:
+        raise ValueError("The geometry contains no triangles")
     mesh = mesh.compute_normals(split_vertices=True, feature_angle=35).connectivity()
     ids = mesh.cell_data["RegionId"]
     count = int(ids.max()) + 1
     return mesh, [base_name if count == 1 else f"{base_name}_{index}" for index in range(count)]
+
+
+class SurfaceTopology:
+    """Index coincident STL vertices once, including across named patches."""
+
+    def __init__(self, mesh):
+        import numpy as np
+
+        self.points, indices = np.unique(mesh.points, axis=0, return_inverse=True)
+        self.triangles = indices.reshape(-1)[mesh.faces.reshape(-1, 4)[:, 1:]]
+        self.regions = np.asarray(mesh.cell_data["RegionId"])
+
+    def patch(self, region):
+        import numpy as np
+
+        cells = np.flatnonzero(self.regions == region)
+        triangles = self.triangles[cells]
+        edges = triangles[:, ((0, 1), (1, 2), (2, 0))].reshape(-1, 2)
+        edges.sort(axis=1)
+        edges, counts = np.unique(edges, axis=0, return_counts=True)
+        rim = edges[(counts == 1) & (edges[:, 0] != edges[:, 1])]
+        return cells, np.unique(triangles), rim
 
 
 def write_geometry(path, mesh, names):

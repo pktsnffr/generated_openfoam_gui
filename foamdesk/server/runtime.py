@@ -12,6 +12,7 @@ from contextvars import ContextVar
 from pathlib import Path
 
 TARGET_RELEASE = "14"
+RELEASE_NAMES = {"14": "OpenFOAM 14 (Foundation)", "v2606": "OpenFOAM v2606 (OpenCFD)"}
 PROTOCOL_VERSION = 1
 AUTH_PROMPT = "FOAMDESK_SUDO_PASSWORD_REQUIRED"
 ACTIVE_JOBS = {"queued", "running"}
@@ -35,8 +36,8 @@ def atomic_write(path, content):
         Path(temporary).unlink(missing_ok=True)
 
 
-def find_bashrc(configured=None):
-    candidates = [configured, os.environ.get("FOAMDESK_BASHRC")]
+def bashrc_candidates(configured=None, registered=()):
+    candidates = [configured, *registered, os.environ.get("FOAMDESK_BASHRC")]
     project = os.environ.get("WM_PROJECT_DIR")
     if project:
         candidates.append(str(Path(project) / "etc/bashrc"))
@@ -46,10 +47,41 @@ def find_bashrc(configured=None):
     ]
     candidates += sorted(glob.glob("/usr/lib/openfoam/*/etc/bashrc"), reverse=True)
     candidates += sorted(glob.glob("/opt/openfoam*/etc/bashrc"), reverse=True)
+    candidates += sorted((Path.home() / "OpenFOAM").glob("OpenFOAM-*/etc/bashrc"))
+    seen = set()
     for candidate in candidates:
         if candidate and Path(candidate).expanduser().is_file():
-            return str(Path(candidate).expanduser().resolve())
-    return None
+            path = str(Path(candidate).expanduser().resolve())
+            if path not in seen:
+                seen.add(path)
+                yield path
+
+
+def find_bashrc(configured=None):
+    return next(bashrc_candidates(configured), None)
+
+
+def configuration(path):
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def select_bashrc(path, bashrc):
+    settings = configuration(path)
+    settings["installations"] = list(
+        dict.fromkeys(
+            item
+            for item in [*settings.get("installations", []), settings.get("bashrc"), bashrc]
+            if item
+        )
+    )
+    settings["bashrc"] = bashrc
+    atomic_json(path, settings)
+
+
+def foam_family(version):
+    # OpenCFD versions are named for their release year and month (e.g. v2606).
+    number = (version or "").removeprefix("v")
+    return "opencfd" if len(number) == 4 and number.isdigit() else "foundation"
 
 
 def foam_command(bashrc, arguments):
@@ -119,13 +151,20 @@ def environment(bashrc):
     if not bashrc:
         return {"found": False, "target": TARGET_RELEASE}
     env = _foam_environment(bashrc)
-    executable = shutil.which("foamRun", path=env.get("PATH", os.defpath))
+    version = env.get("WM_PROJECT_VERSION")
+    family = foam_family(version)
+    path = env.get("PATH", os.defpath)
+    executable = shutil.which("foamRun", path=path)
+    mesh = shutil.which("blockMesh", path=path)
+    dictionary = shutil.which("foamDictionary", path=path)
     return {
-        "version": env.get("WM_PROJECT_VERSION"),
+        "version": version,
+        "family": family,
         "tutorials": env.get("FOAM_TUTORIALS"),
         "project": env.get("WM_PROJECT_DIR"),
         "foamRun": executable,
-        "found": bool(executable),
+        "blockMesh": mesh,
+        "found": bool(mesh and dictionary) if family == "opencfd" else bool(executable),
         "bashrc": bashrc,
         "target": TARGET_RELEASE,
     }

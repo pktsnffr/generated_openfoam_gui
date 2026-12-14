@@ -110,6 +110,63 @@ class ConnectionDialog(QDialog):
         return values
 
 
+class OpenFOAMDialog(QDialog):
+    def __init__(self, info, parent, *, installing=False):
+        super().__init__(parent)
+        self.setWindowTitle("OpenFOAM installations")
+        self.setMinimumWidth(540)
+        self.choice = None
+        form = QFormLayout(self)
+        active = info["openfoam"]
+        installed = QComboBox()
+        for item in info.get("openfoam_installations", [active] if active.get("found") else []):
+            label = f"OpenFOAM {item['version']} — {item['bashrc']}"
+            if item["bashrc"] == active.get("bashrc"):
+                label += " (active)"
+            installed.addItem(label, item["bashrc"])
+        installed.setPlaceholderText("No working installation detected")
+        if installed.count():
+            installed.setCurrentIndex(max(0, installed.findData(active.get("bashrc"))))
+        use = QPushButton("Use selected")
+        use.setEnabled(installed.count() > 0)
+        use.clicked.connect(lambda: self.choose("configure", installed.currentData()))
+        row = QHBoxLayout()
+        row.addWidget(installed, 1)
+        row.addWidget(use)
+        form.addRow("Installed", row)
+
+        releases = QComboBox()
+        for plan in info.get("installation_choices", [info["installation"]]):
+            releases.addItem(plan.get("name", f"OpenFOAM {plan['release']}"), plan)
+        install = QPushButton("Install selected")
+        install.clicked.connect(lambda: self.choose("install", releases.currentData()))
+        options = QHBoxLayout()
+        options.addWidget(releases, 1)
+        options.addWidget(install)
+        form.addRow("Available to install", options)
+        detail = QLabel()
+        detail.setWordWrap(True)
+        form.addRow(detail)
+
+        def show_plan():
+            plan = releases.currentData()
+            install.setEnabled(bool(plan and plan["supported"]))
+            detail.setText(plan["description"] if plan else "")
+
+        releases.currentIndexChanged.connect(show_plan)
+        show_plan()
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        custom = buttons.addButton("Enter bashrc path", QDialogButtonBox.ButtonRole.ActionRole)
+        custom.clicked.connect(lambda: self.choose("custom", None))
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+        (releases if installing or not installed.count() else installed).setFocus()
+
+    def choose(self, action, value):
+        self.choice = action, value
+        self.accept()
+
+
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -176,9 +233,12 @@ class Window(QMainWindow):
         self.action(toolbar, "Connect", self.connect_server)
         self.action(toolbar, "Disconnect", self.disconnect_server)
         toolbar.addSeparator()
-        self.install_action = self.action(toolbar, "Install OpenFOAM 14", self.install_openfoam)
+        self.install_action = self.action(toolbar, "Install OpenFOAM", self.install_openfoam)
         self.install_action.setVisible(False)
-        self.action(toolbar, "OpenFOAM path", self.configure_openfoam)
+        self.installations_action = self.action(
+            toolbar, "OpenFOAM installations", lambda: self.request("hello")
+        )
+        self.installations_action.setEnabled(False)
         self.action(toolbar, "Save install log", self.save_install_log)
         toolbar.addSeparator()
         self.action(toolbar, "New tutorial case", self.new_case)
@@ -580,13 +640,14 @@ class Window(QMainWindow):
         self.refresh()
         self.load_active_mesh()
         foam = info["openfoam"]
-        if requested or not foam.get("found") or foam.get("version") != foam.get("target"):
+        if requested or not foam.get("found"):
             QTimer.singleShot(0, self.offer_install)
 
     def update_server_info(self, info):
         self.info = info
         foam = info["openfoam"]
         self.install_action.setVisible(not foam.get("found", False))
+        self.installations_action.setEnabled(True)
         description = f"OpenFOAM {foam.get('version')}" if foam.get("found") else "OpenFOAM missing"
         version = info.get("agent_version", "0.1.0")
         self.statusBar().showMessage(
@@ -605,6 +666,7 @@ class Window(QMainWindow):
             self.statusBar().showMessage("Disconnected · remote jobs continue running")
         self.info = None
         self.install_action.setVisible(False)
+        self.installations_action.setEnabled(False)
         self.install_in_progress = False
         self.install_requested = False
 
@@ -622,14 +684,32 @@ class Window(QMainWindow):
     def offer_install(self):
         if not self.info or self.install_in_progress:
             return
-        plan = self.info["installation"]
-        if not plan["supported"]:
-            self.report_error(
-                "Automatic installation supports Debian and Ubuntu. Configure an existing bashrc on this OS."
-            )
+        if "installation_choices" in self.info:
+            self.choose_openfoam(installing=True)
+        else:
+            self.confirm_install(self.info["installation"])
+
+    def choose_openfoam(self, *, installing=False):
+        if self.install_in_progress:
             return
+        dialog = OpenFOAMDialog(self.info, self, installing=installing)
+        if dialog.exec() != QDialog.DialogCode.Accepted or dialog.choice is None:
+            return
+        action, value = dialog.choice
+        if action == "install":
+            self.confirm_install(value)
+        elif action == "custom":
+            self.configure_openfoam()
+        elif value and value != self.info["openfoam"].get("bashrc") and self.may_discard_mesh():
+            self.request("configure", bashrc=value)
+
+    def confirm_install(self, plan):
+        if not plan["supported"]:
+            self.report_error(plan["description"])
+            return
+        name = plan.get("name", f"OpenFOAM {plan['release']}")
         message = (
-            f"Install Foundation OpenFOAM {plan['release']} on {plan['distribution']}?\n\n"
+            f"Install {name} on {plan['distribution']}?\n\n"
             f"{plan['description']}\n\n"
             "Sudo authentication will be requested here when needed.\n"
             f"Output will be saved on the server to\n{self.info['install_log']}"
@@ -639,13 +719,16 @@ class Window(QMainWindow):
             == QMessageBox.StandardButton.Yes
         ):
             self.install_in_progress = True
-            self.request("install")
+            if "installation_choices" in self.info:
+                self.request("install", release=plan["release"])
+            else:
+                self.request("install")
 
     def configure_openfoam(self):
         path, accepted = QInputDialog.getText(
             self, "OpenFOAM environment", "Remote path to OpenFOAM etc/bashrc"
         )
-        if accepted and path:
+        if accepted and path and self.may_discard_mesh():
             self.request("configure", bashrc=path)
 
     def save_install_log(self):
@@ -1004,12 +1087,13 @@ class Window(QMainWindow):
         )
         if local:
             try:
-                from .geometry import read_geometry, write_geometry
+                from .geometry import read_geometry, surface_name, write_geometry
 
                 mesh, names = read_geometry(local)
                 directory = Path(self.preview_cache.name) / str(uuid.uuid4())
                 directory.mkdir()
-                normalized = directory / (re.sub(r"\W", "_", Path(local).stem) + ".stl")
+                stem = surface_name(Path(local).stem).replace(".", "_")
+                normalized = directory / f"{stem}.stl"
                 write_geometry(normalized, mesh, names)
                 remote = f"{self.geometry_folder()}/{normalized.name}"
                 self.pending_geometry = (str(normalized), remote, (mesh, names))
@@ -1020,6 +1104,8 @@ class Window(QMainWindow):
                 self.report_error(f"Geometry upload failed: {error}")
 
     def geometry_folder(self):
+        if self.info and self.info["openfoam"].get("family") == "opencfd":
+            return "constant/triSurface"
         if "constant/triSurface" in self.case_paths and "constant/geometry" not in self.case_paths:
             return "constant/triSurface"
         return "constant/geometry"
@@ -1178,9 +1264,16 @@ class Window(QMainWindow):
                     "Saved blockMesh/snappyHexMesh dictionaries and initial-field boundary conditions on the server"
                 )
                 self.refresh()
-        elif action in {"install", "configure"}:
+        elif action in {"install", "configure", "hello"}:
+            previous = (self.info or {}).get("openfoam", {}).get("bashrc")
             self.install_in_progress = False
             self.update_server_info(data)
+            if previous != data["openfoam"].get("bashrc") and self.case:
+                self.mesh_settings_pending = False
+                self.mesh_editor.reset()
+                self.load_active_mesh()
+            if action == "hello":
+                self.choose_openfoam()
         elif action == "cases":
             for index in range(self.files.topLevelItemCount() - 1, -1, -1):
                 if self.files.topLevelItem(index).text(0) not in data:
