@@ -20,6 +20,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from foamdesk.server.stl import edge_components
+
 from .geometry import SurfaceTopology
 
 SURFACE_ACTOR = "Imported surface"
@@ -76,6 +78,8 @@ class SurfaceBrowser(QWidget):
         self.patch_mesh = None
         self.patch_vertices = ()
         self.edges = ()
+        self.loops = []
+        self.active_edges = ()
         self.rim = set()
         patches.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         patches.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -96,11 +100,16 @@ class SurfaceBrowser(QWidget):
         self.scope = QComboBox()
         self.scope.addItems(("Patch vertices", "Patch rim vertices", "All STL vertices"))
         self.scope.currentIndexChanged.connect(self.update_vertices)
+        self.loop = QComboBox()
+        self.loop.addItem("All patch rims")
+        self.loop.currentIndexChanged.connect(self.loop_selected)
+        self.loop.setEnabled(False)
         self.pick_vertices = QCheckBox("Pick vertices in 3D")
         self.pick_vertices.toggled.connect(self.overlay_changed)
         filters.addWidget(self.scope, 1)
         filters.addWidget(self.pick_vertices)
         layout.addLayout(filters)
+        layout.addWidget(self.loop)
         self.summary = QLabel(
             "Open an STL, then select a patch by name or by clicking its surface."
         )
@@ -135,15 +144,19 @@ class SurfaceBrowser(QWidget):
         self.patch_mesh = None
         self.patch_vertices = ()
         self.edges = ()
+        self.loops = []
+        self.active_edges = ()
         self.rim = set()
         if self.topology is not None and region >= 0:
             cells, self.patch_vertices, self.edges = self.topology.patch(region)
             if len(cells):
                 self.patch_mesh = self.mesh.extract_cells(cells)
                 self.rim = set(map(int, self.edges.ravel()))
+                self.loops = edge_components(self.edges.tolist())
                 self.summary.setText(
                     f"{len(cells):,} triangles · {len(self.patch_vertices):,} patch vertices · "
-                    f"{len(self.rim):,} rim vertices"
+                    f"{len(self.rim):,} rim vertices · "
+                    f"{sum(closed for _, closed in self.loops):,} closed boundary loops"
                 )
         elif self.topology is not None:
             self.summary.setText(
@@ -153,11 +166,31 @@ class SurfaceBrowser(QWidget):
             self.summary.setText(
                 "Open an STL, then select a patch by name or by clicking its surface."
             )
+        with QSignalBlocker(self.loop):
+            self.loop.clear()
+            self.loop.addItem("All patch rims")
+            for number, (edges, closed) in enumerate(self.loops, start=1):
+                count = len({i for edge in edges for i in edge})
+                label = "Loop" if closed else "Open rim"
+                self.loop.addItem(f"{label} {number} · {count:,} vertices")
+            self.loop.setEnabled(bool(self.loops))
+        self.update_vertices()
+
+    def loop_selected(self, index):
+        if index > 0:
+            with QSignalBlocker(self.scope):
+                self.scope.setCurrentIndex(1)
         self.update_vertices()
 
     def update_vertices(self, *_):
         import numpy as np
 
+        if self.scope.currentIndex() != 1:
+            with QSignalBlocker(self.loop):
+                self.loop.setCurrentIndex(0)
+        index = self.loop.currentIndex()
+        individual = index > 0
+        self.active_edges = np.asarray(self.loops[index - 1][0]) if individual else self.edges
         if self.topology is None:
             self.model.set_vertices((), (), set())
         else:
@@ -165,7 +198,7 @@ class SurfaceBrowser(QWidget):
             if self.scope.currentIndex() == 2:
                 ids = np.arange(len(points))
             elif self.scope.currentIndex() == 1:
-                ids = np.array(sorted(self.rim), dtype=int)
+                ids = np.unique(self.active_edges).astype(int)
             else:
                 ids = np.asarray(self.patch_vertices, dtype=int)
             self.model.set_vertices(points, ids, self.rim)
@@ -201,9 +234,9 @@ class SurfaceBrowser(QWidget):
                 reset_camera=False,
                 render=False,
             )
-        if len(self.edges):
-            points, edge_ids = np.unique(self.edges, return_inverse=True)
-            lines = np.column_stack((np.full(len(self.edges), 2), edge_ids.reshape(-1, 2)))
+        if len(self.active_edges):
+            points, edge_ids = np.unique(self.active_edges, return_inverse=True)
+            lines = np.column_stack((np.full(len(self.active_edges), 2), edge_ids.reshape(-1, 2)))
             plotter.add_mesh(
                 pv.PolyData(self.topology.points[points], lines=lines),
                 name="Patch rim",

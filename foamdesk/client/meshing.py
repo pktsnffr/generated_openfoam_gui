@@ -9,14 +9,21 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QDoubleSpinBox,
     QFileDialog,
+    QFormLayout,
     QGridLayout,
     QHBoxLayout,
     QInputDialog,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
+    QSpinBox,
     QSplitter,
+    QStyledItemDelegate,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -24,7 +31,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from foamdesk.server.meshing import HEX_FACES, WORD, foam_text, parse_value
+from foamdesk.server.meshing import BLOCK, HEX_FACES, WORD, foam_text, parse_value
+from foamdesk.server.stl import is_stl
 
 from .geometry import read_geometry, write_geometry
 from .surface_browser import SURFACE_ACTOR, VERTEX_ACTOR, SurfaceBrowser
@@ -54,6 +62,56 @@ def readonly(widget, columns):
                 item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
 
 
+class PatchTypeEditor(QStyledItemDelegate):
+    def __init__(self, parent, *, extra=()):
+        super().__init__(parent)
+        self.choices = ("wall", "patch", "inlet", "outlet", "symmetryPlane", "symmetry", *extra)
+
+    def createEditor(self, parent, option, index):
+        editor = QComboBox(parent)
+        editor.setEditable(True)
+        editor.addItems(self.choices)
+
+        def commit():
+            self.commitData.emit(editor)
+            self.closeEditor.emit(editor)
+
+        editor.activated.connect(commit)
+        return editor
+
+    def setEditorData(self, editor, index):
+        editor.setCurrentText(index.data())
+
+    def setModelData(self, editor, model, index):
+        model.setData(index, editor.currentText().strip())
+
+
+class BackgroundDomainDialog(QDialog):
+    def __init__(self, parent, bounds):
+        super().__init__(parent)
+        self.setWindowTitle("Create rectangular domain from STL")
+        layout = QFormLayout(self)
+        self.padding = QDoubleSpinBox()
+        self.padding.setDecimals(12)
+        self.padding.setRange(0.000000000001, 1e12)
+        self.padding.setValue(max(high - low for low, high in bounds) * 0.5)
+        self.padding.setSuffix(" m")
+        layout.addRow("Padding on each side", self.padding)
+        self.cells = []
+        for axis in ("X", "Y", "Z"):
+            count = QSpinBox()
+            count.setRange(1, 10000)
+            count.setValue(20)
+            self.cells.append(count)
+            layout.addRow(f"{axis} cells", count)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addRow(buttons)
+
+
 class MeshEditor(QWidget):
     def __init__(self, window):
         super().__init__()
@@ -62,8 +120,11 @@ class MeshEditor(QWidget):
         self.dirty = False
         self.geometry = None
         self.geometry_path = None
+        self.inspection = None
+        self.patch_upload_pending = False
         self.region_names = []
         self.field_patch = None
+        self.field_values = []
         self.selected_face = None
         self.preview_points = None
         layout = QVBoxLayout(self)
@@ -72,7 +133,7 @@ class MeshEditor(QWidget):
             [
                 ("Load mesh settings", self.reload),
                 ("Upload geometry", window.upload_geometry),
-                ("Open selected geometry", self.open_geometry),
+                ("Open server STL", self.open_geometry),
                 ("Update preview", self.preview),
                 ("Save mesh settings to server", self.save),
                 ("View generated cells", window.preview_mesh),
@@ -98,22 +159,48 @@ class MeshEditor(QWidget):
         self.blocks.itemChanged.connect(self.block_selected)
         self.vertices.itemSelectionChanged.connect(self.vertices_selected)
         self.vertices.itemChanged.connect(self.coordinates_changed)
-        self.patches = table(["Patch name", "Mesh type", "Face vertex loops (separate with ;)"])
+        self.patches = table(
+            ["Patch name", "Role or mesh type", "Face vertex loops (separate with ;)"]
+        )
+        self.patches.setItemDelegateForColumn(
+            1, PatchTypeEditor(self.patches, extra=("empty", "wedge", "cyclic"))
+        )
+        self.patches.setColumnWidth(1, 128)
         self.patches.itemSelectionChanged.connect(self.patch_selected)
         self.fields = table(["Field", "Boundary dictionary (OpenFOAM syntax)"])
         self.surfaces = table(["Use", "Surface name", "File", "Min level", "Max level"])
-        self.regions = table(["STL patch", "Boundary name", "Mesh type"])
+        self.regions = table(["STL patch", "Boundary name", "Role or mesh type"])
+        self.regions.setItemDelegateForColumn(2, PatchTypeEditor(self.regions))
+        self.regions.setColumnWidth(1, 151)
         self.regions.itemSelectionChanged.connect(self.region_selected)
         self.surface_browser = SurfaceBrowser(
             self.regions, self.inspect_stl, self.start_region_selection
         )
+        self.server_surface_label = QLabel()
+        self.server_surface_label.setWordWrap(True)
+        self.make_domain = QPushButton("Create rectangular domain from STL")
+        self.make_domain.clicked.connect(self.create_background)
+        self.use_surface = QCheckBox("Use STL in snappyHexMesh")
+        self.use_surface.toggled.connect(self.set_surface_enabled)
+        setup = QWidget()
+        setup_layout = QGridLayout(setup)
+        setup_layout.setContentsMargins(0, 0, 0, 0)
+        setup_layout.addWidget(self.server_surface_label, 0, 0, 1, 2)
+        setup_layout.addWidget(self.use_surface, 1, 0)
+        setup_layout.addWidget(self.make_domain, 1, 1)
+        self.surface_browser.layout().insertWidget(1, setup)
+        self.surface_controls = setup
+        self.surface_controls.hide()
         self.template = QComboBox()
         self.template_row = QWidget()
         conditions = QHBoxLayout(self.template_row)
         conditions.setContentsMargins(0, 0, 0, 0)
-        conditions.addWidget(QLabel("Copy initial conditions from"))
+        conditions.addWidget(QLabel("Initial-field template"))
         conditions.addWidget(self.template, 1)
-        self.surface_browser.layout().insertWidget(2, self.template_row)
+        copy_conditions = QPushButton("Copy to patch")
+        copy_conditions.clicked.connect(self.copy_field_template)
+        conditions.addWidget(copy_conditions)
+        self.surface_browser.layout().insertWidget(3, self.template_row)
         self.template_row.hide()
         for title, widget in [
             ("Block cells", self.blocks),
@@ -210,6 +297,7 @@ class MeshEditor(QWidget):
             self.regions,
         ):
             widget.itemChanged.connect(self.changed)
+        self.surfaces.itemChanged.connect(lambda _: self.sync_surface_enabled())
         self.inside.textEdited.connect(self.changed)
 
     def changed(self, *_):
@@ -222,11 +310,15 @@ class MeshEditor(QWidget):
         self.state = None
         self.geometry = None
         self.geometry_path = None
+        self.inspection = None
+        self.patch_upload_pending = False
         self.region_names = []
         self.field_patch = None
+        self.field_values = []
         self.selected_face = None
         self.preview_points = None
         self.template_row.hide()
+        self.surface_controls.hide()
         self.surface_browser.set_surface(None, editable=False)
         self.pick_corners.setChecked(False)
         for widget in (
@@ -255,6 +347,7 @@ class MeshEditor(QWidget):
         self.regions.blockSignals(True)
         self.state = copy.deepcopy(data)
         self.field_patch = None
+        self.field_values = []
         populate(
             self.blocks,
             [
@@ -281,7 +374,8 @@ class MeshEditor(QWidget):
         self.surfaces.blockSignals(False)
         self.inside.setText(" ".join(map(str, data["inside_point"])))
         self.template.clear()
-        self.template.addItems([p["name"] for p in data["patches"]])
+        for patch in data["patches"]:
+            self.template.addItem(patch["name"], patch["original"])
         wall = next((i for i, p in enumerate(data["patches"]) if p["type"] == "wall"), 0)
         self.template.setCurrentIndex(wall)
         self.fields.setRowCount(0)
@@ -302,6 +396,7 @@ class MeshEditor(QWidget):
             readonly(self.regions, (0,))
         self.patches.blockSignals(False)
         self.regions.blockSignals(False)
+        self.sync_surface_enabled()
         self.dirty = False
         self.status.setText(
             "Loaded server mesh dictionaries and initial-field boundary conditions. Pick a face or region to edit it."
@@ -498,27 +593,42 @@ class MeshEditor(QWidget):
     def store_fields(self):
         if self.state and self.field_patch:
             for row, field in enumerate(self.state["fields"]):
-                value = parse_value(self.text(self.fields, row, 1))
+                text = self.text(self.fields, row, 1)
+                if text == self.field_values[row]:
+                    continue
+                value = parse_value(text)
                 if not isinstance(value, dict) or "type" not in value:
                     raise ValueError("Each boundary condition needs a dictionary with a type entry")
                 field["boundaries"][self.field_patch] = value
 
-    def show_fields(self, name, template=None):
+    def show_fields(self, name):
         try:
             self.store_fields()
             self.field_patch = name
-            rows = []
-            for field in self.state["fields"]:
-                boundary = field["boundaries"].setdefault(
-                    name, copy.deepcopy(field["boundaries"].get(template, {"type": "zeroGradient"}))
-                )
-                rows.append((field["path"], foam_text(boundary)))
-            populate(self.fields, rows)
+            self.field_values = [
+                foam_text(field["boundaries"].get(name, {"type": "zeroGradient"}))
+                for field in self.state["fields"]
+            ]
+            populate(
+                self.fields,
+                [
+                    (field["path"], text)
+                    for field, text in zip(self.state["fields"], self.field_values)
+                ],
+            )
             readonly(self.fields, (0,))
             self.field_label.setText(f"Boundary conditions for {name}")
             self.fields.selectRow(0)
         except ValueError as error:
             self.window.report_error(str(error))
+
+    def copy_field_template(self):
+        if not self.state or not self.field_patch:
+            return
+        template = self.template.currentData()
+        for row, field in enumerate(self.state["fields"]):
+            if template in field["boundaries"]:
+                self.fields.item(row, 1).setText(foam_text(field["boundaries"][template]))
 
     def apply_condition(self):
         row = self.fields.currentRow()
@@ -543,14 +653,18 @@ class MeshEditor(QWidget):
         if self.state and 0 <= row < len(self.state["patches"]):
             if self.field_patch != self.state["patches"][row]["original"]:
                 self.show_fields(self.state["patches"][row]["original"])
-                self.highlight("patch_index", row)
+            self.highlight("patch_index", row)
 
     def region_selected(self):
         selected = self.regions.selectionModel().selectedRows()
         row = selected[0].row() if selected else -1
         self.surface_browser.select_patch(row)
         if self.state and self.geometry_path and row >= 0:
-            self.show_fields(self.text(self.regions, row, 1), self.template.currentText())
+            surface = next(
+                (item for item in self.state["surfaces"] if item["file"] == self.geometry_path), {}
+            )
+            original = self.region_names[row]
+            self.show_fields(surface.get("regions", {}).get(original, original))
 
     def collect(self):
         if not self.state:
@@ -581,6 +695,8 @@ class MeshEditor(QWidget):
                 level=[int(self.text(self.surfaces, row, col)) for col in (3, 4)],
             )
             if surface["file"] == self.geometry_path:
+                if self.inspection and self.inspection["file"] == self.geometry_path:
+                    surface["source_revision"] = self.inspection["revision"]
                 surface["regions"] = {
                     original: self.text(self.regions, i, 1)
                     for i, original in enumerate(self.region_names)
@@ -596,6 +712,8 @@ class MeshEditor(QWidget):
 
     def save(self):
         try:
+            if self.patch_upload_pending:
+                raise ValueError("Wait for the STL patch upload to finish")
             data = self.collect()
             info = self.window.info
             if (
@@ -724,19 +842,109 @@ class MeshEditor(QWidget):
     def open_geometry(self):
         path = self.window.selected_path()
         if path and path.startswith(("constant/geometry/", "constant/triSurface/")):
-            self.window.view_remote(target="geometry")
+            if is_stl(path):
+                self.window.inspect_server_stl(path)
+            else:
+                self.window.view_remote(target="geometry")
         else:
-            self.window.report_error("Select a geometry file in the case tree")
+            self.window.report_error("Select an STL in the case tree")
+
+    def surface_row(self):
+        return (
+            next(
+                (
+                    row
+                    for row, surface in enumerate(self.state["surfaces"])
+                    if surface["file"] == self.geometry_path
+                ),
+                -1,
+            )
+            if self.state
+            else -1
+        )
+
+    def sync_surface_enabled(self):
+        row = self.surface_row()
+        with QSignalBlocker(self.use_surface):
+            self.use_surface.setChecked(
+                row >= 0 and self.surfaces.item(row, 0).checkState() == Qt.CheckState.Checked
+            )
+
+    def set_surface_enabled(self, enabled):
+        row = self.surface_row()
+        if row >= 0:
+            self.surfaces.item(row, 0).setCheckState(
+                Qt.CheckState.Checked if enabled else Qt.CheckState.Unchecked
+            )
+
+    def create_background(self):
+        if not self.inspection or not self.state:
+            self.window.report_error("Open a server STL before creating the rectangular domain")
+            return
+        if self.patch_upload_pending:
+            self.window.report_error("Wait for the STL patch upload to finish")
+            return
+        previous = self.state["revisions"].get(BLOCK)
+        if not self.window.may_discard_mesh():
+            return
+        if (
+            previous
+            and QMessageBox.question(
+                self,
+                "Replace blockMeshDict",
+                "Replace the background blockMeshDict with a rectangular domain? A backup is kept on the server.",
+            )
+            != QMessageBox.StandardButton.Yes
+        ):
+            return
+        dialog = BackgroundDomainDialog(self, self.inspection["bounds"])
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        self.window.request(
+            "create_background_mesh",
+            case=self.window.case,
+            path=self.geometry_path,
+            surface_revision=self.inspection["revision"],
+            block_revision=previous,
+            padding=dialog.padding.value(),
+            cells=[spin.value() for spin in dialog.cells],
+        )
+
+    def finish_patch_edit(self, inspection):
+        if inspection["file"] != self.geometry_path:
+            return
+        self.patch_upload_pending = False
+        self.inspection = inspection
+        self.show_surface_info()
+
+    def show_surface_info(self):
+        if self.inspection:
+            summary = self.inspection
+            self.server_surface_label.setText(
+                f"Server inspected {Path(summary['file']).name} · {summary['triangles']:,} triangles · "
+                f"{len(summary['patches']):,} patches"
+            )
+        self.surface_controls.setVisible(self.inspection is not None)
+        self.sync_surface_enabled()
 
     def inspect_stl(self):
         path, _ = QFileDialog.getOpenFileName(self, "Inspect STL", filter="STL (*.stl)")
         if path:
             self.load_geometry(path, None)
 
-    def load_geometry(self, path, remote_path, geometry=None):
+    def load_geometry(self, path, remote_path, geometry=None, inspection=None):
         try:
-            self.geometry, self.region_names = read_geometry(path) if geometry is None else geometry
+            self.geometry, self.region_names = (
+                read_geometry(path, split=inspection is None) if geometry is None else geometry
+            )
+            if inspection and self.region_names != [
+                patch["name"] for patch in inspection["patches"]
+            ]:
+                raise ValueError("The downloaded STL changed during inspection. Open it again.")
             self.geometry_path = remote_path
+            self.inspection = inspection
+            self.patch_upload_pending = False
+            self.show_surface_info()
             surface = (
                 next((s for s in self.state["surfaces"] if s["file"] == remote_path), {})
                 if self.state
@@ -753,8 +961,10 @@ class MeshEditor(QWidget):
             )
             editable = bool(self.state and remote_path)
             readonly(self.regions, (0,) if editable else (0, 1, 2))
-            self.template_row.setVisible(editable)
-            self.surface_browser.set_surface(self.geometry, editable=editable)
+            self.template_row.setVisible(editable and bool(self.state["fields"]))
+            self.surface_browser.set_surface(
+                self.geometry, editable=editable and inspection is not None
+            )
             with QSignalBlocker(self.pages), QSignalBlocker(self.regions):
                 self.pages.setCurrentWidget(self.surface_page)
                 self.regions.selectRow(0)
@@ -764,8 +974,11 @@ class MeshEditor(QWidget):
             self.window.report_error(f"Geometry failed: {error}")
 
     def start_region_selection(self):
-        if self.geometry is None or not self.geometry_path:
-            self.window.report_error("Open uploaded geometry in this workspace first")
+        if self.geometry is None or not self.inspection:
+            self.window.report_error("Open a server STL in this workspace first")
+            return
+        if self.patch_upload_pending:
+            self.window.report_error("Wait for the STL patch upload to finish")
             return
         self.view.pick = None
         self.view.load(self.geometry)
@@ -819,7 +1032,15 @@ class MeshEditor(QWidget):
         directory.mkdir()
         path = directory / Path(self.geometry_path).name
         write_geometry(path, self.geometry, self.region_names)
+        self.patch_upload_pending = True
         self.window.request(
-            "upload", case=self.window.case, path=self.geometry_path, local=str(path)
+            "upload",
+            case=self.window.case,
+            path=self.geometry_path,
+            local=str(path),
+            inspect=True,
+            patch_edit=True,
+            expected_surface_revision=self.inspection["revision"],
+            preview_root=str(directory),
         )
         self.preview()

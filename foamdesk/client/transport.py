@@ -538,22 +538,46 @@ class Remote(QThread):
                 local = params.pop("local")
                 view = params.pop("view", False)
                 params.pop("target", None)
-                regions = params.pop("regions", None)
+                inspect = params.pop("inspect", False)
+                patch_edit = params.pop("patch_edit", False)
+                preview_root = params.pop("preview_root", None)
+                expected = params.pop("expected_surface_revision", None)
                 if view:
                     local = await self.download_result(params["case"], params["path"], local)
                 else:
+                    if expected:
+                        params["expected_surface_revision"] = expected
                     info = await self.rpc("transfer_path", upload=action == "upload", **params)
+                    params.pop("expected_surface_revision", None)
                     if action == "download":
                         await self.download(info["path"], local)
                     else:
                         await self.upload(local, info["path"], replace=True)
                         if getattr(self, "agent_info", {}).get("mesh_editor"):
                             await self.rpc("uploaded", **params)
-                            if regions is not None:
-                                envelope["mesh_settings"] = await self.rpc(
-                                    "register_geometry", timeout=180, regions=regions, **params
+                        if inspect:
+                            surface = await self.rpc(
+                                "inspect_surface",
+                                timeout=180,
+                                prepare=True,
+                                register=not patch_edit,
+                                split=not patch_edit,
+                                **params,
+                            )
+                            if surface["prepared"] or local.lower().endswith(".gz"):
+                                preview = Path(preview_root) / params["path"]
+                                local = await self.download_result(
+                                    params["case"], params["path"], preview
                                 )
+                            envelope["surface"] = surface
                 result = local
+            elif action == "inspect_surface":
+                local = params.pop("local")
+                result = await self.rpc(action, timeout=180, prepare=True, **params)
+                result["local"] = await self.download_result(params["case"], params["path"], local)
+                result["settings"] = await self.rpc(
+                    "mesh_settings", timeout=180, case=params["case"]
+                )
             elif action == "install_log":
                 await self.download(self.state + "/OpenFoamInstallLog.txt", params["local"])
                 result = params["local"]
@@ -561,7 +585,11 @@ class Remote(QThread):
                 await self.download_case_zip(params["case"], params["local"])
                 result = params["local"]
             else:
-                timeout = 180 if action in {"mesh_settings", "save_mesh_settings"} else 45
+                timeout = (
+                    180
+                    if action in {"mesh_settings", "save_mesh_settings", "create_background_mesh"}
+                    else 45
+                )
                 result = await self.rpc(action, timeout=timeout, **params)
             self.result.emit(action, {**envelope, "data": result})
         except Exception as error:

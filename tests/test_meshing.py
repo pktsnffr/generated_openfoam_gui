@@ -224,3 +224,102 @@ def test_custom_geometry_is_used_by_native_snappy(meshing_service):
     boundary = (editor.root / "constant/polyMesh/boundary").read_text()
     assert "obstacle" in boundary
     assert len(service.history("mesh")) >= 3
+
+
+def test_server_stl_creates_background_and_native_patch_types(meshing_service):
+    import re
+    import shutil
+
+    import pyvista as pv
+
+    service = meshing_service
+    case = "cylinder"
+    root = service.case_path(case)
+    seed = service.case_path("mesh")
+    shutil.copytree(seed, root)
+    (root / "system/blockMeshDict").unlink()
+    (root / "system/snappyHexMeshDict").unlink(missing_ok=True)
+
+    folder = "triSurface" if service.uses_opencfd() else "geometry"
+    path = f"constant/{folder}/cylinder.stl"
+    target = service.file_path(case, path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    cylinder = (
+        pv.Cylinder(center=(1.7, 1.2, 1.1), direction=(0, 0, 1), height=1.5, resolution=24)
+        .clean()
+        .triangulate()
+        .subdivide(1, subfilter="linear")
+    )
+    cylinder.save(target, binary=True)
+    original = target.read_bytes()
+    params = {"case": case, "path": path}
+    readonly = service.dispatch("inspect_surface", params)
+    assert target.read_bytes() == original
+    assert sorted(len(patch["rims"]) for patch in readonly["patches"]) == [1, 1, 2]
+
+    prepared = service.dispatch("inspect_surface", {**params, "prepare": True, "register": True})
+    assert prepared["prepared"]
+    assert service.backup_path(case, path).read_bytes() == original
+    names = [patch["name"] for patch in prepared["patches"]]
+    assert list(prepared["settings"]["surfaces"][0]["regions"]) == names
+    assert all(
+        rim == {"vertices": 48, "closed": True}
+        for patch in prepared["patches"]
+        for rim in patch["rims"]
+    )
+    assert (
+        service.dispatch("inspect_surface", {**params, "prepare": True})["revision"]
+        == prepared["revision"]
+    )
+
+    domain = {
+        **params,
+        "surface_revision": prepared["revision"],
+        "block_revision": None,
+        "padding": 0.85,
+        "cells": [24, 24, 28],
+    }
+    with pytest.raises(ValueError, match="STL changed"):
+        service.dispatch("create_background_mesh", {**domain, "surface_revision": "stale"})
+    state = service.dispatch("create_background_mesh", domain)
+    with pytest.raises(ValueError, match="changed"):
+        service.dispatch("create_background_mesh", domain)
+    assert state["blocks"][0]["cells"] == domain["cells"]
+    assert all(
+        low < point < bound[0]
+        for point, bound, low in zip(
+            state["inside_point"], prepared["bounds"], state["vertices"][0]
+        )
+    )
+    bad = copy.deepcopy(state)
+    wall = next(patch["name"] for patch in prepared["patches"] if len(patch["rims"]) == 2)
+    bad["region_types"] = {wall: "symmetryPlane"}
+    with pytest.raises(ValueError, match="curved"):
+        service.dispatch("save_mesh_settings", {"case": case, "settings": bad})
+
+    cap = next(name for name in names if name != wall)
+    state["surfaces"][0]["regions"][cap] = "cylinderCap"
+    state["region_types"] = {"cylinderCap": "symmetryPlane"}
+    state["patches"][2].update(name="sideSymmetry", type="symmetryPlane")
+    saved = service.dispatch("save_mesh_settings", {"case": case, "settings": state})
+    assert saved["patches"][0]["type"] == "inlet"
+    assert saved["patches"][1]["type"] == "outlet"
+    for field in saved["fields"]:
+        assert field["boundaries"]["sideSymmetry"]["type"] == "symmetryPlane"
+        assert field["boundaries"]["cylinderCap"]["type"] == "symmetryPlane"
+
+    for operation in ("blockMesh", "snappyHexMesh", "checkMesh"):
+        result = completed(service, service.start_job(case, operation, str(uuid.uuid4())))
+    assert "Mesh OK." in result["text"]
+    boundary = (root / "constant/polyMesh/boundary").read_text()
+    for name, kind in (
+        ("inlet", "patch"),
+        ("outlet", "patch"),
+        ("sideSymmetry", "symmetryPlane"),
+        ("cylinderCap", "symmetryPlane"),
+        (wall, "wall"),
+    ):
+        assert re.search(
+            rf"\b{name}\s*\{{\s*type\s+{kind}\s*;[^{{}}]*nFaces\s+[1-9]\d*",
+            boundary,
+        ), boundary

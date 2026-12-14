@@ -1,9 +1,12 @@
 """Triangulated geometry with named, selectable STL regions."""
 
+import gzip
 import re
 import struct
 import warnings
 from pathlib import Path
+
+from foamdesk.server.stl import surface_name
 
 SOLID = re.compile(
     r"^[ \t]*solid\b[ \t]*([^\n]*)\n(.*?)^[ \t]*endsolid\b[^\n]*", re.M | re.S | re.I
@@ -11,12 +14,7 @@ SOLID = re.compile(
 VERTEX = re.compile(r"\bvertex\s+(\S+\s+\S+\s+\S+)", re.I)
 
 
-def surface_name(label):
-    name = re.sub(r"[^a-zA-Z0-9_.-]", "_", label.strip()) or "surface"
-    return name if name[0].isalpha() or name.startswith("_") else f"surface_{name}"
-
-
-def read_geometry(path):
+def read_geometry(path, *, split=True):
     import numpy as np
     import pyvista as pv
 
@@ -65,7 +63,7 @@ def read_geometry(path):
         )
         mesh = pv.PolyData(points, faces)
         mesh.cell_data["RegionId"] = np.concatenate(labels)
-        if len(names) > 1:
+        if len(names) > 1 or not split:
             return mesh, names
         base_name = names[0]
     else:
@@ -117,7 +115,8 @@ def write_geometry(path, mesh, names):
     # Format each batch at NumPy's shortest round-trip precision.
     vector = "%s %s %s"
     facet = f"facet normal {vector}\nouter loop\n" + f"vertex {vector}\n" * 3 + "endloop\nendfacet"
-    with Path(path).open("w") as stream:
+    path = Path(path)
+    with (gzip.open if path.suffix.lower() == ".gz" else Path.open)(path, "wt") as stream:
         for index, name in enumerate(names):
             stream.write(f"solid {name}\n")
             stop = offsets[index + 1]
