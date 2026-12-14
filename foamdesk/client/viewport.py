@@ -193,11 +193,12 @@ class Viewport(QWidget):
             if mode == "Full dataset":
                 mesh = self.datasets.get(self.surface.currentData())
                 if mesh is not None or len(self.datasets) == 1:
-                    self.plotter.add_mesh(self.selected_data(), **options)
+                    label = self.surface.currentData() or next(iter(self.datasets))
+                    self.plotter.add_mesh(self.selected_data(), name=label, **options)
                 elif getattr(self, "mesh_context", False):
                     for label, piece in self.datasets.items():
                         opacity = 0.15 if label.startswith("blockMesh") else 1
-                        self.plotter.add_mesh(piece, opacity=opacity, **options)
+                        self.plotter.add_mesh(piece, name=label, opacity=opacity, **options)
                 else:
                     import pyvista as pv
 
@@ -232,8 +233,14 @@ class Viewport(QWidget):
             picker.SetPickFromList(self.pick_actor is not None)
             # Redraw replaces the marker actor, so the pick list must follow it.
             actor = self.plotter.renderer.actors.get(self.pick_actor)
+            picker.SetTolerance(0.025)
             if actor is not None:
                 picker.AddPickList(actor)
+                dataset = actor.mapper.dataset
+                if getattr(dataset, "n_verts", 0) == dataset.n_cells:
+                    # Limit the hit radius to the visible point markers so nearby
+                    # vertices in a triangulated rim do not steal the click.
+                    picker.SetTolerance(0.004)
 
     def add_filter(self, mode, scalar, options):
         mesh = self.selected_data()

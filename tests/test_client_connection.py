@@ -4,10 +4,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from PySide6.QtCore import QSettings, QStandardPaths, Qt
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QMessageBox, QPushButton
 
 from foamdesk.client import transport
-from foamdesk.client.app import ConnectionDialog, Window
+from foamdesk.client.app import ConnectionDialog, OpenFOAMDialog, Window
 
 
 def test_windows_worker_filters_only_the_tornado_bridge_notice(tmp_path, monkeypatch):
@@ -110,6 +110,60 @@ def test_install_connects_first_and_successful_connection_restores_profile(tmp_p
     assert not window.install_in_progress
     window.remote = None
     window.close()
+
+
+def test_openfoam_dialog_can_install_and_activate_different_releases(tmp_path, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setattr(QStandardPaths, "writableLocation", lambda _: str(tmp_path))
+    app = QApplication.instance() or QApplication([])
+    window = Window()
+    window.request = Mock()
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes)
+    foundation = {"version": "14", "found": True, "bashrc": "/opt/openfoam14/etc/bashrc"}
+    opencfd = {
+        "version": "v2606",
+        "found": True,
+        "bashrc": "/usr/lib/openfoam/openfoam2606/etc/bashrc",
+    }
+    plans = [
+        {
+            "release": edition["version"],
+            "supported": True,
+            "description": "Install signed packages",
+            "distribution": "Ubuntu",
+        }
+        for edition in (foundation, opencfd)
+    ]
+    window.update_server_info(
+        {
+            "openfoam": foundation,
+            "openfoam_installations": [foundation, opencfd],
+            "installation": plans[0],
+            "installation_choices": plans,
+            "workspace": "/cases",
+            "install_log": "/install.log",
+        }
+    )
+
+    def click_choice(dialog, text):
+        installed, available = dialog.findChildren(QComboBox)
+        installed.setCurrentIndex(1)
+        available.setCurrentIndex(1)
+        next(button for button in dialog.findChildren(QPushButton) if button.text() == text).click()
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(OpenFOAMDialog, "exec", lambda dialog: click_choice(dialog, "Use selected"))
+    window.choose_openfoam()
+    window.request.assert_called_once_with("configure", bashrc=opencfd["bashrc"])
+
+    window.request.reset_mock()
+    monkeypatch.setattr(
+        OpenFOAMDialog, "exec", lambda dialog: click_choice(dialog, "Install selected")
+    )
+    window.offer_install()
+    window.request.assert_called_once_with("install", release="v2606")
+    window.close()
+    app.processEvents()
 
 
 def test_case_tree_monitor_and_job_advancement_keep_solver_history(tmp_path, monkeypatch):

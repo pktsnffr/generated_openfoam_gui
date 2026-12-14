@@ -102,7 +102,7 @@ def test_install_failure_is_logged(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(
         installer,
         "installation_plan",
-        lambda: {"supported": True, "method": "apt", "codename": "noble"},
+        lambda release: {"supported": True, "method": "apt", "codename": "noble"},
     )
 
     def fail(arguments, log):
@@ -118,12 +118,44 @@ def test_install_failure_is_logged(tmp_path, monkeypatch, capsys):
 
 
 def test_installer_retains_signature_checks():
-    script = installer.privileged_script({"method": "apt", "codename": "resolute"})
-    assert "http://dl.openfoam.org/ubuntu %s main" in script
-    assert "--proto '=https' https://dl.openfoam.org/gpg.key" in script
-    assert "signed-by=" in script
-    assert "--allow-unauthenticated" not in script
-    assert "openfoam14" in script
+    foundation = installer.privileged_script({"method": "apt", "codename": "resolute"})
+    opencfd = installer.privileged_script(
+        {"method": "apt", "codename": "trixie", "release": "v2606"}
+    )
+    assert "http://dl.openfoam.org/ubuntu %s main" in foundation
+    assert "https://dl.openfoam.org/gpg.key" in foundation
+    assert "678184F120A87A475F6569726C0DAC728B29D817" in foundation
+    assert "apt-get install -y --no-install-recommends openfoam14" in foundation
+    assert "https://dl.openfoam.com/repos/deb %s main" in opencfd
+    assert "DC93C096174122E256DA24063386DD74948D208F" in opencfd
+    assert "signed-by=/etc/apt/keyrings/foamdesk-openfoam2606.gpg" in opencfd
+    assert "openfoam2606 openfoam2606-tutorials" in opencfd
+    assert "--allow-unauthenticated" not in foundation + opencfd
+
+
+def test_can_switch_between_registered_installations(service, tmp_path, monkeypatch):
+    versions = {}
+    programs = tmp_path / "bin"
+    programs.mkdir()
+    for command in ("blockMesh", "foamDictionary", "foamRun"):
+        (programs / command).touch(mode=0o755)
+    for version in ("14", "v2606"):
+        script = tmp_path / version
+        script.write_text(f'export WM_PROJECT_VERSION={version}\nexport PATH="{programs}:$PATH"\n')
+        versions[version] = str(script)
+    from foamdesk.server import service as server
+
+    monkeypatch.setattr(
+        server, "bashrc_candidates", lambda active, registered: dict.fromkeys([active, *registered])
+    )
+
+    assert service.dispatch("configure", {"bashrc": versions["14"]})["openfoam"]["version"] == "14"
+    selected = service.dispatch("configure", {"bashrc": versions["v2606"]})
+    assert selected["openfoam"]["family"] == "opencfd"
+    assert {item["version"] for item in selected["openfoam_installations"]} == {"14", "v2606"}
+    reopened = Service(service.state)
+    assert reopened.dispatch("hello", {})["openfoam"]["version"] == "v2606"
+    assert reopened.dispatch("configure", {"bashrc": versions["14"]})["openfoam"]["version"] == "14"
 
 
 @pytest.fixture

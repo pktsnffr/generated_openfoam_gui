@@ -530,6 +530,8 @@ class Remote(QThread):
                     f"cd {shlex.quote(self.release)} && exec {shlex.quote(self.python)} "
                     f"-m foamdesk.server.installer --state {shlex.quote(self.state)} --yes"
                 )
+                if params.get("release"):
+                    command += f" --release {shlex.quote(params['release'])}"
                 await self.stream(command)
                 result = await self.rpc("hello")
             elif action in {"download", "upload"}:
