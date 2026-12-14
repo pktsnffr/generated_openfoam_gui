@@ -178,33 +178,41 @@ boundary dictionary, including values and arbitrary OpenFOAM condition types.
 **Move picked face to selected patch** changes loop membership graphically.
 Shared block faces still require compatible subdivisions and grading.
 
-In **Meshing → STL patches**, use **Inspect local STL** to browse a binary or ASCII
-STL without a connection. **Upload geometry** also accepts OBJ, PLY and supported
-VTK surfaces. It uploads a named STL, registers it in `snappyHexMeshDict`, and
-shows it inside the case's background blocks. Existing named solids are kept.
-Other surfaces are grouped at sharp edges and disconnected components.
+In **Meshing → STL patches**, use **Upload geometry** to send a binary or ASCII STL
+to the selected case. The server reads the stored triangles, identifies the patches
+and their rims, and registers the STL in `system/snappyHexMeshDict`. It preserves
+the solid names in a multi-patch STL and splits single-solid surfaces at sharp
+edges and disconnected components. If the server rewrites the STL with named solids, the original is saved
+in `.foamdesk-backups`. OBJ, PLY and supported VTK surfaces are converted to STL
+before upload. Select an STL in the case tree and click **Open server STL** to
+inspect geometry already in the case. **Inspect local STL** works without a connection.
 
-Select a patch in the table or click it in the 3D view. The table lists its unique
-vertex IDs and coordinates. Set the filter to **Patch rim vertices** to show only
-the vertices on the patch's outer and inner edges. A closed patch has no rim.
-Select rows to highlight and label them. Turn on **Pick vertices in 3D** to select
-the corresponding row by clicking a marker. The **All STL vertices** filter
-lists the whole surface, including vertices shared by multiple patches.
+Select a patch in the table or click it in 3D. Choose **Patch rim vertices** to
+list the vertices on its rims. The loop selector isolates a single rim when a
+patch has more than one. Select rows to highlight their vertices or turn on
+**Pick vertices in 3D** to find their IDs by clicking the markers.
 
-For a case surface, edit **Boundary name** and **Mesh type** in the patch table.
-**Create patch from triangle selection** lets you press R, drag over the
-triangles and assign them a new patch name. Save mesh settings afterward to
-register the patch. Review the copied initial conditions before solving.
+Click **Create rectangular domain from STL** and choose the padding in metres
+and the cell count on each axis. The server uses the stored STL bounds to create
+`system/blockMeshDict` and set a fluid point outside the STL in
+`system/snappyHexMeshDict`. STL coordinates are interpreted as metres. The new
+domain starts with an inlet at minimum X, an outlet at maximum X, and walls on
+the remaining faces. Replacing a block dictionary requires confirmation and
+keeps a server backup.
 
-Set surface refinement levels and a point inside the fluid region, in metres,
-then **Save mesh settings to server**. This saves blockMesh/snappyHexMesh entries
-and initial-field boundary conditions, with revision checks and backups. Mesh
-settings cannot be saved while a case operation is active. Run `blockMesh`,
-`snappyHexMesh` where configured, and `checkMesh`. Imported surfaces and the
-fluid point must fit the intended background mesh. Complex curved blocks,
-code-generated topology, grading expressions, feature extraction, layer controls
-and specialized region workflows remain available in **Case parameters**.
-This editor provides polygon and triangle selection rather than a CAD modeller.
+Edit the domain faces in **Boundary loops** and the STL surface assignments in
+**STL patches**. Inlet and outlet roles are written as OpenFOAM `patch` boundaries
+with the corresponding group. Use `symmetryPlane` on planar patches. Set the
+solver-specific initial field values under **Field conditions**. **Create patch
+from triangle selection** lets you press R, drag over triangles and name a new
+patch. **Save mesh settings to server** updates the case dictionaries and initial
+fields. You can also edit the refinement levels and retained fluid point.
+
+Run `blockMesh`, `snappyHexMesh`, then `checkMesh` in **Simulation jobs**. Use
+**Case parameters** for specialized settings such as curved blocks, feature
+extraction and layer controls. The cylinder-in-box validation shows the
+[patch selection](docs/validation/stl-meshing/01-server-stl-loop.png) and
+[checked mesh](docs/validation/stl-meshing/04-checked-mesh.png).
 
 **View generated cells** exports the complete mesh from `constant`, without
 solution fields, downloads its compressed output and opens it in the meshing

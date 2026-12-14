@@ -18,6 +18,7 @@ from pathlib import Path
 
 from foamdesk import __version__
 
+from . import stl
 from .installer import installation_plan
 from .meshing import Meshing
 from .runtime import (
@@ -173,6 +174,10 @@ class Service:
             "history": self.history,
             "uploaded": self.uploaded,
             "register_geometry": self.register_geometry,
+            "inspect_surface": self.inspect_surface,
+            "create_background_mesh": lambda case, **params: Meshing(self, case).create_background(
+                **params
+            ),
         }
         if method not in methods:
             raise ValueError(f"Unknown method {method}")
@@ -185,7 +190,9 @@ class Service:
                     "graceful_stop",
                     "save_mesh_settings",
                     "register_geometry",
+                    "create_background_mesh",
                 }
+                or (method == "inspect_surface" and params.get("prepare"))
                 or (method == "entry" and params.get("value") is not None)
                 or (method == "transfer_path" and params.get("upload"))
             ):
@@ -193,9 +200,13 @@ class Service:
                     result = methods[method](**params)
             else:
                 result = methods[method](**params)
-        if method in {"save_file", "save_mesh_settings", "start_job", "graceful_stop"} or (
-            method == "entry" and params.get("value") is not None
-        ):
+        if method in {
+            "save_file",
+            "save_mesh_settings",
+            "create_background_mesh",
+            "start_job",
+            "graceful_stop",
+        } or (method == "entry" and params.get("value") is not None):
             detail = (
                 params.get("path")
                 or params.get("operation")
@@ -228,21 +239,59 @@ class Service:
         self.record_history(case, f"Uploaded geometry: {path}")
         return {"saved": path}
 
-    def register_geometry(self, case, path, regions):
+    def surface_file(self, case, path):
+        file = self.file_path(case, path)
+        if (
+            not stl.is_stl(file)
+            or not file.is_file()
+            or file.parent not in {self.file_path(case, folder) for folder in GEOMETRY_FOLDERS}
+        ):
+            raise ValueError("Select an STL in the case geometry folder")
+        return file
+
+    def inspect_surface(self, case, path, prepare=False, register=False, split=False):
+        file = self.surface_file(case, path)
+        if register and not prepare:
+            raise ValueError("Prepare the STL before registering it")
+        before = stl.revision(file)
+        surface = stl.Surface(file, split=split)
+        if stl.revision(file) != before:
+            raise ValueError("The STL changed during inspection. Open it again.")
+        prepared = prepare and surface.needs_preparation
+        if prepared:
+            self.transfer_path(case, path, upload=True)
+            backup = self.backup_path(case, path)
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=backup.parent, delete=False) as stream:
+                temporary = Path(stream.name)
+            try:
+                shutil.copy2(file, temporary)
+                os.replace(temporary, backup)
+            finally:
+                temporary.unlink(missing_ok=True)
+            surface.write(file)
+            self.record_history(case, f"Prepared named STL patches: {path}")
+        result = {
+            **surface.summary(),
+            "file": path,
+            "revision": stl.revision(file) if prepared else before,
+            "prepared": prepared,
+        }
+        if register:
+            result["settings"] = self.register_surface(case, path, surface.names)
+        return result
+
+    def register_geometry(self, case, path, regions=None):
+        # Keep older clients working while deriving the region list from the server file.
+        return self.inspect_surface(case, path, prepare=True, register=True)["settings"]
+
+    def register_surface(self, case, path, names):
         editor = Meshing(self, case)
         settings = editor.state()
-        surface = next((item for item in settings["surfaces"] if item["file"] == path), None)
-        if surface is None:
-            raise ValueError("Upload a supported geometry file into this case first")
-        surface.update(enabled=True, regions={name: name for name in regions})
-        template = next((p["name"] for p in settings["patches"] if p["type"] == "wall"), None)
-        import copy
-
-        for field in settings["fields"]:
-            for name in regions:
-                field["boundaries"].setdefault(
-                    name, copy.deepcopy(field["boundaries"].get(template, {"type": "zeroGradient"}))
-                )
+        surface = next(item for item in settings["surfaces"] if item["file"] == path)
+        surface.update(
+            enabled=True, regions={name: surface["regions"].get(name, name) for name in names}
+        )
         result = editor.apply(settings)
         self.record_history(case, f"Registered geometry and boundary regions: {path}")
         return result
@@ -285,6 +334,7 @@ class Service:
             "case_zip": True,
             "mesh_editor": True,
             "block_vertex_editing": True,
+            "server_stl_inspection": True,
             "openfoam": foam,
             "installation": plans[0],
             "installation_choices": plans,
@@ -768,7 +818,7 @@ class Service:
         current = self.read_file(case, "system/controlDict")
         return self.entry(case, "system/controlDict", "stopAt", "writeNow", current["revision"])
 
-    def transfer_path(self, case, path, upload=False):
+    def transfer_path(self, case, path, upload=False, expected_surface_revision=None):
         file = self.file_path(case, path)
         if not upload and path == "foamdesk-export.zip":
             exports = [record for record in self.list_jobs(case) if record["operation"] == "export"]
@@ -785,6 +835,10 @@ class Service:
                 raise ValueError(
                     "Geometry uploads belong in constant/geometry or constant/triSurface"
                 )
+            if expected_surface_revision and (
+                not file.is_file() or stl.revision(file) != expected_surface_revision
+            ):
+                raise ValueError("The STL changed on the server. Open it again before editing.")
             file.parent.mkdir(parents=True, exist_ok=True)
         elif not file.is_file():
             raise ValueError("Download file does not exist")

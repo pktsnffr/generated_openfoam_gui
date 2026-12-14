@@ -8,12 +8,15 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
+from . import stl
 from .runtime import ACTIVE_JOBS, atomic_write, run_foam
 
 TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|[{}\[\]();]|[^\s{}\[\]();]+')
 WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
 BLOCK = "system/blockMeshDict"
 SNAPPY = "system/snappyHexMeshDict"
+FLOW_ROLES = ("inlet", "outlet")
+CONSTRAINTS = {"empty", "symmetry", "symmetryPlane", "wedge", "cyclic", "cyclicAMI", "cyclicACMI"}
 # Local corner order in OpenFOAM's hex cell model.
 HEX_FACES = (
     (0, 4, 7, 3),
@@ -98,6 +101,71 @@ def foam_text(value):
         return " ".join(map(foam_text, value))
     text = str(value)
     return json.dumps(text) if any(char.isspace() or char in '{}();"' for char in text) else text
+
+
+def patch_kind(info, default):
+    kind = info.get("type", default)
+    groups = info.get("inGroups", [])
+    if kind == "patch" and isinstance(groups, list):
+        return next((role for role in FLOW_ROLES if role in groups), kind)
+    return kind
+
+
+def set_patch_kind(info, kind):
+    if not WORD.fullmatch(kind):
+        raise ValueError("Choose a valid OpenFOAM patch type")
+    info["type"] = "patch" if kind in FLOW_ROLES else kind
+    groups = info.get("inGroups", [])
+    if isinstance(groups, list):
+        groups = [group for group in groups if group not in FLOW_ROLES]
+        if kind in FLOW_ROLES:
+            groups.append(kind)
+        if groups:
+            info["inGroups"] = groups
+        else:
+            info.pop("inGroups", None)
+
+
+def background_box(bounds, padding, cells):
+    low = [axis[0] - padding for axis in bounds]
+    high = [axis[1] + padding for axis in bounds]
+    if not 0 < padding or not all(
+        a < lower <= upper < b and math.isfinite(b - a)
+        for (lower, upper), a, b in zip(bounds, low, high)
+    ):
+        raise ValueError("Use finite positive padding around the STL, in metres")
+    if len(cells) != 3 or any(type(n) is not int or not 1 <= n <= 10000 for n in cells):
+        raise ValueError("Use three cell counts between 1 and 10,000")
+    vertices = [
+        [high[i] if upper else low[i] for i, upper in enumerate(vertex)]
+        for vertex in (
+            (0, 0, 0),
+            (1, 0, 0),
+            (1, 1, 0),
+            (0, 1, 0),
+            (0, 0, 1),
+            (1, 0, 1),
+            (1, 1, 1),
+            (0, 1, 1),
+        )
+    ]
+    names = ("inlet", "outlet", "yMin", "yMax", "zMin", "zMax")
+    boundary = []
+    for name, face in zip(names, HEX_FACES):
+        info = {"faces": [list(face)]}
+        set_patch_kind(info, name if name in FLOW_ROLES else "wall")
+        boundary.extend((name, info))
+    blocks = ["hex", list(range(8)), cells, "simpleGrading", [1, 1, 1]]
+    point = [a + min(padding * 0.4, (b - a) / (3 * count)) for a, b, count in zip(low, high, cells)]
+    if any(not a < coord < b for a, coord, b in zip(low, point, high)):
+        raise ValueError("Increase the padding to place a fluid point inside the box")
+    source = (
+        "FoamFile { format ascii; class dictionary; object blockMeshDict; }\n"
+        f"vertices {foam_text(vertices)};\n"
+        f"blocks {foam_text(blocks)};\n"
+        f"boundary {foam_text(boundary)};\n"
+    )
+    return source, point
 
 
 def hex_block_positions(blocks):
@@ -213,7 +281,7 @@ class Meshing:
                     {
                         "name": name,
                         "original": name,
-                        "type": info.get("type", "patch"),
+                        "type": patch_kind(info, "patch"),
                         "faces": [[int(i) for i in face] for face in info.get("faces", [])],
                     }
                 )
@@ -246,10 +314,10 @@ class Meshing:
                         "level": list(map(int, refinement.get("level", [1, 1]))),
                         "type": refinement.get("patchInfo", {}).get("type", "wall"),
                         "region_types": {
-                            region: refinement.get("regions", {})
-                            .get(region, {})
-                            .get("patchInfo", {})
-                            .get("type", "wall")
+                            region: patch_kind(
+                                refinement.get("regions", {}).get(region, {}).get("patchInfo", {}),
+                                "wall",
+                            )
                             for region in regions
                         },
                         "regions": {
@@ -273,6 +341,38 @@ class Meshing:
             else:
                 result["revisions"][path] = None
         return result
+
+    def create_background(self, path, surface_revision, block_revision, padding, cells):
+        if any(job["status"] in ACTIVE_JOBS for job in self.service.list_jobs(self.case)):
+            raise ValueError(
+                "Wait for the active case operation to finish before creating the domain"
+            )
+        file = self.service.surface_file(self.case, path)
+        if stl.revision(file) != surface_revision:
+            raise ValueError("The STL changed on the server. Open it again.")
+        surface = stl.Surface(file)
+        if surface.needs_preparation or stl.revision(file) != surface_revision:
+            raise ValueError(
+                "Open the STL in the meshing workspace again before creating the domain"
+            )
+        source, point = background_box(surface.bounds, float(padding), cells)
+        old = self.service.read_file(self.case, BLOCK) if (self.root / BLOCK).exists() else None
+        self.service.save_file(self.case, BLOCK, source, block_revision)
+        try:
+            settings = self.state()
+            selected = next(item for item in settings["surfaces"] if item["file"] == path)
+            names = selected["regions"]
+            selected.update(
+                enabled=True, regions={name: names.get(name, name) for name in surface.names}
+            )
+            settings["inside_point"] = point
+            return self.apply(settings)
+        except Exception:
+            if old is None:
+                (self.root / BLOCK).unlink(missing_ok=True)
+            else:
+                atomic_write(self.root / BLOCK, old["text"].encode())
+            raise
 
     def ensure_snappy(self):
         if (self.root / SNAPPY).exists():
@@ -412,9 +512,11 @@ class Meshing:
                 ):
                     raise ValueError("Use valid patch types and face vertex indices")
                 boundary[index] = patch["name"]
-                boundary[index + 1]["type"] = patch["type"]
+                set_patch_kind(boundary[index + 1], patch["type"])
                 boundary[index + 1]["faces"] = patch["faces"]
-            if any(blocks[corners] != old_blocks[corners] for corners in positions.values()):
+            if boundary != old_boundary or any(
+                blocks[corners] != old_blocks[corners] for corners in positions.values()
+            ):
                 check_patch_faces(old_blocks, blocks, positions.values(), old_boundary, boundary)
             edits[BLOCK] = {"vertices": vertices, "blocks": blocks, "boundary": boundary}
         enabled = [surface for surface in settings["surfaces"] if surface.get("enabled")]
@@ -447,6 +549,30 @@ class Meshing:
                     for region, target in surface.get("regions", {}).items()
                 ):
                     raise ValueError("Region and boundary names must be OpenFOAM words")
+                region_types = {
+                    region: settings.get("region_types", {}).get(
+                        target, surface.get("region_types", {}).get(region, "wall")
+                    )
+                    for region, target in surface.get("regions", {}).items()
+                }
+                expected = surface.get("source_revision")
+                symmetry_regions = {
+                    region for region, kind in region_types.items() if kind == "symmetryPlane"
+                }
+                if expected or symmetry_regions:
+                    file = self.service.surface_file(self.case, surface["file"])
+                    if expected and stl.revision(file) != expected:
+                        raise ValueError("The STL changed on the server. Open it again.")
+                    inspected = stl.Surface(file)
+                    if not set(region_types).issubset(inspected.names):
+                        raise ValueError(
+                            "The selected regions must match the STL solids on the server"
+                        )
+                    for region in symmetry_regions:
+                        if not inspected.is_planar(region):
+                            raise ValueError(
+                                f"STL region {region} is curved. Choose symmetry or wall."
+                            )
                 key = next(
                     (
                         key
@@ -455,34 +581,36 @@ class Meshing:
                     ),
                     file.name if opencfd else name,
                 )
-                old_name = geometry.get(key, {}).get("name", key)
-                geometry[key] = {
-                    "type": "triSurfaceMesh" if opencfd else "triSurface",
-                    "file": file.name,
-                    "name": name,
-                    "regions": {
-                        region: {"name": target}
-                        for region, target in surface.get("regions", {}).items()
+                entry = geometry.setdefault(key, {})
+                old_name = entry.get("name", key)
+                regions = surface.get("regions", {})
+                existing_regions = entry.get("regions", {})
+                entry.update(
+                    type=entry.get("type", "triSurfaceMesh" if opencfd else "triSurface"),
+                    file=file.name,
+                    name=name,
+                    regions={
+                        region: {**existing_regions.get(region, {}), "name": target}
+                        for region, target in regions.items()
                     },
-                }
+                )
                 levels = [int(level) for level in surface["level"]]
                 if len(levels) != 2 or not 0 <= levels[0] <= levels[1] <= 12:
                     raise ValueError(
                         "Refinement requires a minimum and maximum level between 0 and 12"
                     )
                 detail = refinement.pop(old_name, {})
-                detail.update(level=levels, patchInfo={"type": surface.get("type", "wall")})
-                detail["regions"] = {
-                    region: {
-                        "level": levels,
-                        "patchInfo": {
-                            "type": settings.get("region_types", {}).get(
-                                target, surface.get("region_types", {}).get(region, "wall")
-                            )
-                        },
-                    }
-                    for region, target in surface.get("regions", {}).items()
-                }
+                old_levels = detail.get("level")
+                detail["level"] = levels
+                set_patch_kind(detail.setdefault("patchInfo", {}), surface.get("type", "wall"))
+                existing_regions = detail.get("regions", {})
+                detail["regions"] = {}
+                for region, kind in region_types.items():
+                    region_info = existing_regions.get(region, {})
+                    if region_info.get("level", old_levels) == old_levels:
+                        region_info["level"] = levels
+                    set_patch_kind(region_info.setdefault("patchInfo", {}), kind)
+                    detail["regions"][region] = region_info
                 refinement[name] = detail
             point_key = "locationInMesh" if opencfd else "insidePoint"
             controls[point_key] = settings["inside_point"]
@@ -495,12 +623,33 @@ class Meshing:
                     value = boundaries.pop(old)
                     if new not in field["boundaries"]:
                         boundaries[new] = value
-            template = next((p["name"] for p in settings["patches"] if p["type"] == "wall"), None)
+            patch_types = {p["name"]: p["type"] for p in settings["patches"]}
             for surface in enabled:
-                for target in surface.get("regions", {}).values():
-                    boundaries.setdefault(
-                        target, copy.deepcopy(boundaries.get(template, {"type": "zeroGradient"}))
+                patch_types.update(
+                    {
+                        target: settings.get("region_types", {}).get(
+                            target, surface.get("region_types", {}).get(region, "wall")
+                        )
+                        for region, target in surface.get("regions", {}).items()
+                    }
+                )
+            for name, kind in patch_types.items():
+                if kind in CONSTRAINTS:
+                    if boundaries.get(name, {}).get("type") != kind:
+                        boundaries[name] = {"type": kind}
+                elif name not in boundaries or boundaries[name].get("type") in CONSTRAINTS:
+                    template = next(
+                        (
+                            boundaries[other]
+                            for other, role in patch_types.items()
+                            if other != name
+                            and role == kind
+                            and other in boundaries
+                            and boundaries[other].get("type") not in CONSTRAINTS
+                        ),
+                        {"type": "zeroGradient"},
                     )
+                    boundaries[name] = copy.deepcopy(template)
             edits[field["path"]] = {"boundaryField": boundaries}
         originals = {path: self.service.read_file(self.case, path) for path in edits}
         for path, original in originals.items():

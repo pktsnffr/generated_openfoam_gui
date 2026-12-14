@@ -560,6 +560,8 @@ class Window(QMainWindow):
         self.tree_pending = False
         if message.startswith("mesh_settings:"):
             self.mesh_settings_pending = False
+        if message.startswith("upload:"):
+            self.mesh_editor.patch_upload_pending = False
         if message.startswith("tail_file:"):
             self.data_file = None
         if message.startswith("install:"):
@@ -1071,34 +1073,66 @@ class Window(QMainWindow):
             target=target,
         )
 
+    def inspect_server_stl(self, path):
+        if not self.info or not self.info.get("server_stl_inspection"):
+            self.report_error(
+                "Reconnect after server jobs finish to update the STL inspection agent"
+            )
+            return
+        if not self.may_discard_mesh():
+            return
+        directory = Path(self.preview_cache.name) / str(uuid.uuid4())
+        self.request(
+            "inspect_surface",
+            case=self.case,
+            path=path,
+            local=str(directory.joinpath(*PurePosixPath(path).parts)),
+        )
+
     def upload_geometry(self):
         if not self.case:
             self.report_error("Select a case first")
             return
-        if self.info and not self.info.get("mesh_editor"):
+        if not self.info or not self.info.get("server_stl_inspection"):
             self.report_error(
-                "Reconnect after server jobs finish to update the geometry and meshing agent"
+                "Reconnect after server jobs finish to update the STL inspection agent"
             )
+            return
+        if not self.may_discard_mesh():
             return
         local, _ = QFileDialog.getOpenFileName(
             self,
             "Upload geometry",
-            filter="Geometry (*.stl *.obj *.ply *.vtk *.vtp);;All files (*)",
+            filter="Geometry (*.stl *.stl.gz *.obj *.ply *.vtk *.vtp);;All files (*)",
         )
         if local:
             try:
-                from .geometry import read_geometry, surface_name, write_geometry
+                from foamdesk.server.stl import is_stl, surface_name
 
-                mesh, names = read_geometry(local)
+                source = Path(local)
+                stem = source.name.removesuffix(source.suffix)
+                compressed = source.name.lower().endswith(".stl.gz")
+                if compressed:
+                    stem = stem[:-4]
+                filename = surface_name(stem).replace(".", "_") + (
+                    ".stl.gz" if compressed else ".stl"
+                )
+                if not is_stl(source):
+                    from .geometry import read_geometry, write_geometry
+
+                    directory = Path(self.preview_cache.name) / str(uuid.uuid4())
+                    directory.mkdir()
+                    local = str(directory / filename)
+                    write_geometry(local, *read_geometry(source))
+                remote = f"{self.geometry_folder()}/{filename}"
                 directory = Path(self.preview_cache.name) / str(uuid.uuid4())
-                directory.mkdir()
-                stem = surface_name(Path(local).stem).replace(".", "_")
-                normalized = directory / f"{stem}.stl"
-                write_geometry(normalized, mesh, names)
-                remote = f"{self.geometry_folder()}/{normalized.name}"
-                self.pending_geometry = (str(normalized), remote, (mesh, names))
                 self.request(
-                    "upload", case=self.case, path=remote, local=str(normalized), regions=names
+                    "upload",
+                    case=self.case,
+                    path=remote,
+                    local=local,
+                    inspect=True,
+                    preview_root=str(directory),
                 )
             except Exception as error:
                 self.report_error(f"Geometry upload failed: {error}")
@@ -1236,6 +1270,11 @@ class Window(QMainWindow):
             self.mesh_editor.load_geometry(*geometry)
             self.tabs.setCurrentIndex(4)
 
+    def show_server_surface(self, path, surface):
+        self.mesh_editor.load(surface.pop("settings"), preview=False)
+        self.mesh_editor.load_geometry(path, surface["file"], inspection=surface)
+        self.tabs.setCurrentIndex(4)
+
     def on_result(self, action, envelope):
         request, data = envelope["request"], envelope["data"]
         local_save = action == "case_zip" or (action == "download" and not request.get("view"))
@@ -1257,12 +1296,18 @@ class Window(QMainWindow):
                     + event["message"]
                 )
             self.operations.scrollToBottom()
-        elif action in {"mesh_settings", "save_mesh_settings"}:
+        elif action == "inspect_surface":
+            self.show_server_surface(data["local"], data)
+            self.refresh_tree()
+        elif action in {"mesh_settings", "save_mesh_settings", "create_background_mesh"}:
             self.show_mesh_settings(data)
             if action == "save_mesh_settings":
                 self.saved(
                     "Saved blockMesh/snappyHexMesh dictionaries and initial-field boundary conditions on the server"
                 )
+                self.refresh()
+            elif action == "create_background_mesh":
+                self.saved("Saved the STL-based blockMeshDict and snappyHexMeshDict on the server")
                 self.refresh()
         elif action in {"install", "configure", "hello"}:
             previous = (self.info or {}).get("openfoam", {}).get("bashrc")
@@ -1422,10 +1467,12 @@ class Window(QMainWindow):
                 f"Saved geometry on server at {self.info['workspace']}/{self.case}/{request['path']}"
             )
             self.refresh()
-            if "mesh_settings" in envelope:
-                self.show_mesh_settings(envelope["mesh_settings"])
-            elif request.get("regions") is not None:
-                self.request("mesh_settings", case=self.case)
+            if "surface" in envelope:
+                surface = envelope["surface"]
+                if request.get("patch_edit"):
+                    self.mesh_editor.finish_patch_edit(surface)
+                else:
+                    self.show_server_surface(data, surface)
         elif action == "download":
             path = Path(data)
             if not request.get("view"):
