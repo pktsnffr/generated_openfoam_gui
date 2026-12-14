@@ -229,6 +229,7 @@ class MeshEditor(QWidget):
                 hint.setWordWrap(True)
                 box.addWidget(hint)
             if widget == self.patches:
+                self.patch_page = page
                 move = QPushButton("Move picked face to selected patch")
                 move.clicked.connect(self.move_face)
                 box.addWidget(move)
@@ -402,6 +403,10 @@ class MeshEditor(QWidget):
             "Loaded server mesh dictionaries and initial-field boundary conditions. Pick a face or region to edit it."
         )
         if preview:
+            if self.pages.currentWidget() is self.patch_page:
+                self.patch_selected()
+            elif self.pages.currentWidget() is self.surface_page:
+                self.region_selected()
             self.preview()
             self.block_selected()
 
@@ -495,6 +500,7 @@ class MeshEditor(QWidget):
                 reset_camera=False,
             )
         self.draw_topology_selection()
+        self.draw_patch_selection()
 
     def surface_preview_active(self):
         return (
@@ -653,7 +659,7 @@ class MeshEditor(QWidget):
         if self.state and 0 <= row < len(self.state["patches"]):
             if self.field_patch != self.state["patches"][row]["original"]:
                 self.show_fields(self.state["patches"][row]["original"])
-            self.highlight("patch_index", row)
+        self.draw_patch_selection(render=True)
 
     def region_selected(self):
         selected = self.regions.selectionModel().selectedRows()
@@ -810,19 +816,28 @@ class MeshEditor(QWidget):
             self.pages.setCurrentWidget(self.surface_page)
             self.regions.selectRow(int(mesh.cell_data["RegionId"][cell]))
 
-    def highlight(self, array, value):
-        if self.view.plotter and self.view.datasets:
-            self.view.plotter.remove_actor("selection")
-            mesh = self.view.datasets.get("blockMesh boundary loops")
-            if mesh is not None and array in mesh.cell_data:
-                self.view.plotter.add_mesh(
-                    mesh.extract_cells(mesh.cell_data[array] == value),
+    def draw_patch_selection(self, *, render=False):
+        plotter = self.view.plotter
+        if plotter is None or self.pages.currentWidget() is not self.patch_page:
+            return
+        plotter.remove_actor("selected-patch", render=False)
+        mesh = self.view.datasets.get("blockMesh boundary loops")
+        row = self.patches.currentRow()
+        if mesh is not None and row >= 0:
+            selection = mesh.extract_cells(mesh.cell_data["patch_index"] == row)
+            if selection.n_cells:
+                plotter.add_mesh(
+                    selection,
                     color="#ffac32",
-                    opacity=0.8,
-                    name="selection",
+                    opacity=0.65,
+                    name="selected-patch",
                     pickable=False,
                     show_edges=True,
+                    reset_camera=False,
+                    render=False,
                 )
+        if render:
+            plotter.render()
 
     def move_face(self):
         if not self.selected_face or self.patches.currentRow() < 0:
@@ -968,7 +983,7 @@ class MeshEditor(QWidget):
             with QSignalBlocker(self.pages), QSignalBlocker(self.regions):
                 self.pages.setCurrentWidget(self.surface_page)
                 self.regions.selectRow(0)
-            self.surface_browser.select_patch(0)
+            self.region_selected()
             self.preview()
         except Exception as error:
             self.window.report_error(f"Geometry failed: {error}")
