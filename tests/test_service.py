@@ -129,6 +129,11 @@ def test_installer_retains_signature_checks():
     assert "https://dl.openfoam.com/repos/deb %s main" in opencfd
     assert "DC93C096174122E256DA24063386DD74948D208F" in opencfd
     assert "signed-by=/etc/apt/keyrings/foamdesk-openfoam2606.gpg" in opencfd
+    assert opencfd.index("rm -f /etc/apt/sources.list.d/foamdesk-openfoam2606.list") < (
+        opencfd.index("apt-get update")
+    )
+    assert opencfd.index("fingerprints\" !=") < opencfd.index("--dearmor")
+    assert 'install -m 0644 "$keys/keyring.gpg"' in opencfd
     assert "openfoam2606 openfoam2606-tutorials" in opencfd
     assert "--allow-unauthenticated" not in foundation + opencfd
 
