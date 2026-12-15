@@ -163,10 +163,10 @@ class Viewport(QWidget):
             return
         try:
             if self.plotter is None:
-                from pyvistaqt import QtInteractor
+                from .interactor import ViewportInteractor
 
                 self.hint.hide()
-                self.plotter = QtInteractor(self)
+                self.plotter = ViewportInteractor(self)
                 self.layout.addWidget(self.plotter.interactor, 1)
                 self.plotter.set_background("#edf2f5")
             camera = self.plotter.camera_position
