@@ -46,6 +46,24 @@ def test_named_stl_regions_round_trip(tmp_path):
     )
 
 
+def test_surface_topology_patch_cache_is_bounded_and_rebuilt_for_new_surface():
+    import numpy as np
+    import pyvista as pv
+
+    mesh = pv.Cube().triangulate()
+    mesh.cell_data["RegionId"] = np.arange(mesh.n_cells) // 2
+    topology = SurfaceTopology(mesh)
+    first = topology.patch(0)
+    assert topology.patch(0) is first
+    for region in range(1, 5):
+        topology.patch(region)
+    assert topology.patch(0) is not first
+
+    mesh.cell_data["RegionId"] = np.zeros(mesh.n_cells, dtype=int)
+    replacement = SurfaceTopology(mesh)
+    assert len(replacement.patch(0)[0]) == mesh.n_cells
+
+
 def test_tree_snapshot_has_no_entry_cap_and_tracks_deletions(tmp_path):
     service = Service(tmp_path)
     root = service.case_path("large")

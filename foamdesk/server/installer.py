@@ -71,6 +71,10 @@ def installation_plan(release=TARGET_RELEASE):
 def privileged_script(plan):
     common = """set -eu
 export DEBIAN_FRONTEND=noninteractive
+"""
+    if plan.get("release") == "v2606" and plan["method"] == "apt":
+        common += "rm -f /etc/apt/sources.list.d/foamdesk-openfoam2606.list\n"
+    common += """\
 apt-get update
 apt-get install -y --no-install-recommends ca-certificates curl gnupg
 """
@@ -87,6 +91,10 @@ apt-get install -y --no-install-recommends ca-certificates curl gnupg
         repo = "https://dl.openfoam.com/repos/deb"
         source = "foamdesk-openfoam2606.list"
         packages = "openfoam2606 openfoam2606-tutorials"
+        prepare_key = (
+            'gpg --homedir "$keys" --batch --dearmor --output "$keys/keyring.gpg" "$keys/key"\n'
+        )
+        key_file = '"$keys/keyring.gpg"'
     else:
         key_url = "https://dl.openfoam.org/gpg.key"
         fingerprint = "678184F120A87A475F6569726C0DAC728B29D817"
@@ -96,6 +104,8 @@ apt-get install -y --no-install-recommends ca-certificates curl gnupg
         repo = "http://dl.openfoam.org/ubuntu"
         source = "foamdesk-openfoam.list"
         packages = "openfoam14"
+        prepare_key = ""
+        key_file = '"$keys/key"'
     codename = shlex.quote(plan["codename"])
     return (
         common
@@ -107,8 +117,8 @@ if [ "$fingerprints" != '{fingerprint}' ]; then
     echo 'OpenFOAM repository signing key fingerprint does not match' >&2
     exit 1
 fi
-install -d -m 0755 /etc/apt/keyrings
-install -m 0644 "$keys/key" /etc/apt/keyrings/{keyring}
+{prepare_key}install -d -m 0755 /etc/apt/keyrings
+install -m 0644 {key_file} /etc/apt/keyrings/{keyring}
 arch=$(dpkg --print-architecture)
 printf 'deb [arch=%s signed-by=/etc/apt/keyrings/{keyring}] {repo} %s main\\n' "$arch" {codename} > /etc/apt/sources.list.d/{source}
 apt-get update
