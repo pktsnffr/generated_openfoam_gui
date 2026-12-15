@@ -1415,6 +1415,7 @@ class Window(QMainWindow):
             history = self.job_logs.setdefault(identifier, JobLog())
             if request["offset"] != history.offset:
                 return
+            more = data.get("more", data["offset"] - request["offset"] == 65536)
             history.offset = data["offset"]
             history.done = data.get("done", False)
             if data["text"]:
@@ -1425,8 +1426,11 @@ class Window(QMainWindow):
                         self.server_output.insertPlainText(data["text"])
                 if job["operation"] in SOLVER_JOBS:
                     series = history.residuals.feed(data["text"])
-                    if identifier == self.residual_job:
+                    if identifier == self.residual_job and not more:
                         self.plot_samples(self.plot, self.curves, series, symbols=True)
+            if more and identifier in (self.current_job, self.residual_job, self.workflow_job):
+                self.pending_jobs.add(identifier)
+                self.request("watch", job=identifier, offset=history.offset)
             for index in range(self.jobs.topLevelItemCount()):
                 item = self.jobs.topLevelItem(index)
                 if item.data(0, Qt.ItemDataRole.UserRole) == identifier:

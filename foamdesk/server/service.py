@@ -786,6 +786,7 @@ class Service:
             "job": record,
             "offset": offset + len(data),
             "text": data.decode(errors="replace"),
+            "more": offset + len(data) < size,
             "done": record["status"] not in ACTIVE_JOBS and offset + len(data) >= size,
         }
 
