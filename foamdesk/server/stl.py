@@ -32,7 +32,11 @@ def revision(path):
 
 def triangle_edges(triangle):
     a, b, c = triangle
-    return (tuple(sorted((a, b))), tuple(sorted((b, c))), tuple(sorted((c, a))))
+    return (
+        (a, b) if a <= b else (b, a),
+        (b, c) if b <= c else (c, b),
+        (c, a) if c <= a else (a, c),
+    )
 
 
 def edge_components(edges):
@@ -185,7 +189,26 @@ class Surface:
 
     @property
     def bounds(self):
-        return [[min(axis), max(axis)] for axis in zip(*self.points)]
+        points = iter(self.points)
+        first = next(points, None)
+        if first is None:
+            return []
+        min_x, min_y, min_z = first
+        max_x, max_y, max_z = first
+        for x, y, z in points:
+            if x < min_x:
+                min_x = x
+            if y < min_y:
+                min_y = y
+            if z < min_z:
+                min_z = z
+            if x > max_x:
+                max_x = x
+            if y > max_y:
+                max_y = y
+            if z > max_z:
+                max_z = z
+        return [[min_x, max_x], [min_y, max_y], [min_z, max_z]]
 
     def is_planar(self, name):
         group = self.groups[self.names.index(name)]

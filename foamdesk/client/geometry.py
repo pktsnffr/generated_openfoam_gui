@@ -4,6 +4,7 @@ import gzip
 import re
 import struct
 import warnings
+from collections import OrderedDict
 from pathlib import Path
 
 from foamdesk.server.stl import surface_name
@@ -91,17 +92,25 @@ class SurfaceTopology:
         self.points, indices = np.unique(mesh.points, axis=0, return_inverse=True)
         self.triangles = indices.reshape(-1)[mesh.faces.reshape(-1, 4)[:, 1:]]
         self.regions = np.asarray(mesh.cell_data["RegionId"])
+        self._patches = OrderedDict()
 
     def patch(self, region):
         import numpy as np
 
+        if region in self._patches:
+            self._patches.move_to_end(region)
+            return self._patches[region]
         cells = np.flatnonzero(self.regions == region)
         triangles = self.triangles[cells]
         edges = triangles[:, ((0, 1), (1, 2), (2, 0))].reshape(-1, 2)
         edges.sort(axis=1)
         edges, counts = np.unique(edges, axis=0, return_counts=True)
         rim = edges[(counts == 1) & (edges[:, 0] != edges[:, 1])]
-        return cells, np.unique(triangles), rim
+        result = cells, np.unique(triangles), rim
+        self._patches[region] = result
+        if len(self._patches) > 4:
+            self._patches.popitem(last=False)
+        return result
 
 
 def write_geometry(path, mesh, names):
