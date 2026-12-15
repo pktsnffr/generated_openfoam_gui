@@ -248,6 +248,32 @@ def test_case_tree_monitor_and_job_advancement_keep_solver_history(tmp_path, mon
     app.processEvents()
 
 
+def test_residual_history_requests_next_chunk_immediately(tmp_path, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setattr(QStandardPaths, "writableLocation", lambda _: str(tmp_path))
+    app = QApplication.instance() or QApplication([])
+    window = Window()
+    window.select_case("example")
+    window.request = Mock()
+    window.residual_job = "solver"
+    job = {"id": "solver", "case": "example", "operation": "solve", "status": "running"}
+    window.on_result("watch", {
+        "request": {"job": "solver", "offset": 0},
+        "data": {"job": job, "offset": 100, "more": True, "done": False,
+                 "text": "Time = 1\nSolving for p, Initial residual = 0.1\n"},
+    })
+    window.request.assert_called_with("watch", job="solver", offset=100)
+    assert "solver" in window.pending_jobs
+    window.on_result("watch", {
+        "request": {"job": "solver", "offset": 100},
+        "data": {"job": job, "offset": 200, "more": False, "done": False,
+                 "text": "Time = 2\nSolving for p, Initial residual = 0.05\n"},
+    })
+    assert list(window.curves["p"].getData()[0]) == [1, 2]
+    window.close()
+    app.processEvents()
+
+
 def test_meshing_tab_loads_case_without_changing_operation(tmp_path, monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     monkeypatch.setattr(QStandardPaths, "writableLocation", lambda _: str(tmp_path))
